@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use ton_connect_client::{
@@ -798,10 +799,28 @@ fn decode_transaction_request(
     context: &RequestContext<'_>,
     request_id: &str,
     method: String,
-    payload: TransactionPayload,
+    mut payload: TransactionPayload,
     now: u64,
     kind: TransactionRequestKind,
 ) -> Result<TonConnectIncomingRequest, TonConnectSessionError> {
+    if let TransactionPayload::Raw(raw) = &mut payload
+        && let Some(expiry) = &mut raw.valid_until
+    {
+        // Some dApps send 13-digit Date.now() timestamps. Drop fractional
+        // seconds before validation so rounding cannot extend the deadline.
+        const UNIX_MILLIS_THRESHOLD: u64 = 1_000_000_000_000;
+        if *expiry >= UNIX_MILLIS_THRESHOLD {
+            *expiry = Duration::from_millis(*expiry).as_secs();
+        }
+        if u32::try_from(*expiry).is_err() {
+            return Ok(unsupported_request(
+                request_id.to_owned(),
+                method,
+                TonConnectRpcErrorCode::BadRequest,
+                "valid_until exceeds the wallet uint32 range",
+            ));
+        }
+    }
     if let Err(error) = payload.validate_context(now, context.network, &context.address) {
         return Ok(unsupported_request(
             request_id.to_owned(),
@@ -1124,7 +1143,7 @@ mod tests {
             method: "signMessage".to_owned(),
             params: vec![
                 serde_json::json!({
-                    "valid_until": 1_900_000_000_u64,
+                    "valid_until": 1_900_000_000_123_u64,
                     "network": "-3",
                     "from": account.address,
                     "messages": [
@@ -1153,6 +1172,12 @@ mod tests {
         let Some(TonConnectIncomingRequest::SignMessage { request, .. }) = incoming.first() else {
             return Err("authenticated request was not decoded as signMessage".into());
         };
+        assert_eq!(
+            request.intent.expiration,
+            SendExpiration::Exact {
+                unix_timestamp: 1_900_000_000,
+            }
+        );
         assert_eq!(request.intent.messages.len(), 2);
         assert_eq!(request.intent.messages[1].amount, SendAmount::exact("2")?);
         assert!(matches!(

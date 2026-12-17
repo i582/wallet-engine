@@ -1172,6 +1172,46 @@ mod tests {
     }
 
     #[test]
+    fn transaction_expiry_is_normalized_before_validation() -> TestResult {
+        let dapp = SessionCrypto::generate()?;
+        let session = session(&dapp);
+        let (info, _, _) = account();
+        for (wire, seconds) in [
+            (1_800_000_300, 1_800_000_300),
+            (1_800_000_300_999, 1_800_000_300),
+            (4_294_967_295, 4_294_967_295),
+            (4_294_967_295_999, 4_294_967_295),
+        ] {
+            let request = send_request("7", "-3", &info.address, wire, 1);
+            assert_eq!(
+                decode_send(&dapp, &session, &request)?.intent.expiration,
+                SendExpiration::Exact {
+                    unix_timestamp: seconds,
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn omitted_transaction_expiry_keeps_the_engine_default() -> TestResult {
+        let dapp = SessionCrypto::generate()?;
+        let session = session(&dapp);
+        let request = AppRequest {
+            method: "sendTransaction".to_owned(),
+            params: vec![
+                json!({"messages": [{"address": DESTINATION, "amount": "1"}]}).to_string(),
+            ],
+            id: "7".to_owned(),
+        };
+        assert_eq!(
+            decode_send(&dapp, &session, &request)?.intent.expiration,
+            SendExpiration::EngineDefault
+        );
+        Ok(())
+    }
+
+    #[test]
     fn send_transaction_messages_carry_their_address_bounce_flag() -> TestResult {
         let dapp = SessionCrypto::generate()?;
         let session = session(&dapp);
@@ -1274,6 +1314,10 @@ mod tests {
             send_request("1", "-239", &info.address, 1_900_000_000, 1),
             send_request("2", "-3", OTHER_ADDRESS, 1_900_000_000, 1),
             send_request("3", "-3", &info.address, 1_700_000_000, 1),
+            send_request("7", "-3", &info.address, 1_799_999_999_999, 1),
+            send_request("8", "-3", &info.address, 4_294_967_296, 1),
+            send_request("9", "-3", &info.address, 4_294_967_296_000, 1),
+            send_request("10", "-3", &info.address, u64::MAX, 1),
         ];
         for request in bad_requests {
             let decoded = session.decrypt_request(encrypt_for(&dapp, &session, &request)?, now)?;
