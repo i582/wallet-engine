@@ -4,11 +4,14 @@ use async_trait::async_trait;
 use futures::channel::oneshot;
 use futures::executor::block_on;
 use serde_json::{Value, json};
+use ton::ton_core::cell::TonHash;
+use ton::ton_core::traits::tlb::TLB;
+use ton::ton_wallet::{WALLET_SUBWALLET_ID_DEFAULT_TESTNET, WalletData, WalletVersion};
 use wallet_engine::{
     HttpRequest, HttpRequestId, JournalKey, Network, PrepareTransferRequest, PreparedTransfer,
     ProtectedSecretRef, ProviderConfig, SendAmount, SendExpiration, SendIntent, SendMessage,
-    SendMessageBody, SendPhase, StatuslessHostError, TransferSubmissionError, WalletClient,
-    WalletClientConfig, WalletClientError, WalletPlatformHost, WalletStatuslessHost,
+    SendMessageBody, SendPhase, SendPreviewRequest, StatuslessHostError, TransferSubmissionError,
+    WalletClient, WalletClientConfig, WalletClientError, WalletPlatformHost, WalletStatuslessHost,
     WalletTransferPairHost,
 };
 
@@ -19,6 +22,7 @@ struct Relay {
     state: &'static str,
     sync_time: u64,
     indexed_on: Option<usize>,
+    with_data: bool,
     outcome: Result<(), TransferSubmissionError>,
     calls: Mutex<Vec<&'static str>>,
     transfers: Mutex<Vec<PreparedTransfer>>,
@@ -31,6 +35,7 @@ impl Relay {
             state,
             sync_time: 1_800_000_000,
             indexed_on: None,
+            with_data: false,
             outcome,
             calls: Mutex::default(),
             transfers: Mutex::default(),
@@ -68,12 +73,19 @@ impl WalletStatuslessHost for Relay {
         request: HttpRequest,
     ) -> Result<Vec<u8>, StatuslessHostError> {
         let (name, response) = if request.url.contains("/api/v2/getAddressInformation?") {
-            (
-                "account",
-                json!({"ok": true, "result": {
-                    "state": self.state, "balance": "100", "sync_utime": self.sync_time
-                }}),
-            )
+            let mut account = json!({
+                "state": self.state, "balance": "100", "sync_utime": self.sync_time
+            });
+            if self.with_data {
+                let key =
+                    TonHash::from_slice(&test_wallet().public_key()).expect("test wallet key");
+                let mut data = WalletData::new(WALLET_SUBWALLET_ID_DEFAULT_TESTNET, key);
+                data.seqno = 42;
+                let code = WalletVersion::get_code(WalletVersion::Wallet).expect("wallet code");
+                account["code"] = json!(code.to_boc_base64().expect("code BOC"));
+                account["data"] = json!(data.to_boc_base64().expect("data BOC"));
+            }
+            ("account", json!({"ok": true, "result": account}))
         } else if request.url.ends_with("/api/v2/jsonRPC") {
             let rpc: Value = serde_json::from_slice(&request.body).expect("JSON-RPC request");
             assert_eq!(
@@ -84,6 +96,27 @@ impl WalletStatuslessHost for Relay {
             (
                 "seqno",
                 json!({"ok": true, "result": {"stack": [["num", "0x2a"]]}}),
+            )
+        } else if request.url.ends_with("/api/emulate/v1/emulateTrace") {
+            (
+                "emulate",
+                json!({
+                    "mc_block_seqno": 42,
+                    "trace": {"tx_hash": "root", "children": []},
+                    "transactions": {"root": {
+                        "account": test_wallet().testnet_address(),
+                        "total_fees": "3",
+                        "description": {
+                            "aborted": false,
+                            "compute_ph": {"success": true, "exit_code": 0},
+                            "action": {
+                                "success": true, "result_code": 0,
+                                "tot_actions": 1, "skipped_actions": 0, "msgs_created": 1,
+                                "total_action_fees": "1", "total_fwd_fees": "3"
+                            }
+                        }
+                    }}
+                }),
             )
         } else if request.url.contains("/api/v3/transactionsByMessage?") {
             let lookup = 1 + self
@@ -162,6 +195,92 @@ fn request(id: &str) -> PrepareTransferRequest {
             messages: vec![message("50")],
         },
         gasless_messages: None,
+    }
+}
+
+fn preview_request() -> SendPreviewRequest {
+    SendPreviewRequest {
+        intent: request("preview").intent,
+    }
+}
+
+#[test]
+fn paired_preview_returns_the_same_quote_with_one_account_read() {
+    let mut relay = Relay::new("active", Ok(()));
+    Arc::get_mut(&mut relay).expect("unique relay").with_data = true;
+    let client = relay.client();
+    let normal = preview_request();
+    let gasless = vec![message("20"), message("10")];
+    let expected = block_on(client.preview_send(normal.clone())).expect("normal quote");
+    let mut internal = normal.clone();
+    internal.intent.messages = gasless.clone();
+    let sign = block_on(client.preview_sign_message(internal)).expect("gasless validation");
+    assert_eq!(
+        *relay.calls.lock().expect("calls"),
+        ["account", "emulate", "account"]
+    );
+    relay.calls.lock().expect("calls").clear();
+
+    let preview = block_on(client.preview_transfer_pair(normal, gasless)).expect("paired quote");
+    assert_eq!(preview, expected);
+    assert_eq!(preview.valid_until, sign.valid_until);
+
+    assert_eq!(*relay.calls.lock().expect("calls"), ["account", "emulate"]);
+    assert_eq!(relay.platform.secret_read_count(), 0);
+    assert!(relay.transfers.lock().expect("transfers").is_empty());
+}
+
+#[test]
+fn paired_preview_reuses_the_fallback_getter_and_preserves_exact_expiration() {
+    let relay = Relay::new("active", Ok(()));
+    let mut normal = preview_request();
+    normal.intent.expiration = SendExpiration::Exact {
+        unix_timestamp: 1_800_000_123,
+    };
+    let preview = block_on(
+        relay
+            .client()
+            .preview_transfer_pair(normal, vec![message("30")]),
+    )
+    .expect("paired quote");
+    assert_eq!(preview.valid_until, 1_800_000_123);
+    assert_eq!(
+        *relay.calls.lock().expect("calls"),
+        ["account", "seqno", "emulate"]
+    );
+    assert_eq!(relay.platform.secret_read_count(), 0);
+}
+
+#[test]
+fn invalid_relay_batches_are_refused_before_provider_access() {
+    let relay = Relay::new("active", Ok(()));
+    let client = relay.client();
+    let mut all = message("1");
+    all.amount = SendAmount::All;
+    for messages in [vec![], vec![message("1"); 256], vec![message("1"), all]] {
+        let mut sign = preview_request();
+        sign.intent.messages = messages.clone();
+        let error = block_on(client.preview_sign_message(sign)).expect_err("invalid sign intent");
+        let paired = block_on(client.preview_transfer_pair(preview_request(), messages));
+        assert_eq!(paired, Err(error));
+    }
+    assert!(relay.calls.lock().expect("calls").is_empty());
+    assert_eq!(relay.platform.secret_read_count(), 0);
+}
+
+#[test]
+fn paired_preview_preserves_wallet_and_expiration_refusals() {
+    for state in ["frozen", "active"] {
+        let relay = Relay::new(state, Ok(()));
+        let client = relay.client();
+        let mut normal = preview_request();
+        normal.intent.expiration = SendExpiration::Exact {
+            unix_timestamp: 1_800_000_000,
+        };
+        let expected = block_on(client.preview_send(normal.clone())).expect_err("invalid preview");
+        let paired = block_on(client.preview_transfer_pair(normal, vec![message("30")]));
+        assert_eq!(paired, Err(expected));
+        assert_eq!(relay.platform.secret_read_count(), 0);
     }
 }
 

@@ -6,8 +6,8 @@ use crate::wallet::send::FreshSendAccount;
 use crate::wallet::transfer::{prepare_signed_boc, prepare_transfer_emulation};
 use crate::{
     AccountStatus, Boc, DomainError, HttpRequest, HttpRequestId, SendBocRequest, SendEmulation,
-    SendPreview, SendPreviewRequest, SendRequest, SignMessagePreview, TonAddressString,
-    WalletClientConfig, WalletClientError,
+    SendIntent, SendMessage, SendPreview, SendPreviewRequest, SendRequest, SignMessagePreview,
+    TonAddressString, WalletClientConfig, WalletClientError,
 };
 
 use super::WalletClient;
@@ -16,6 +16,13 @@ use super::expiration::resolve_send_expiration;
 use super::provider::{parse_account, parse_send_account};
 use super::send_http::{build_seqno_request, parse_seqno};
 use super::state::{OperationFamily, ensure_running};
+
+fn validate_sign_intent(intent: &SendIntent) -> Result<(), WalletClientError> {
+    intent
+        .exact_value_total()
+        .map(|_| ())
+        .map_err(|_| WalletClientError::InvalidSendRequest)
+}
 
 #[uniffi::export]
 impl WalletClient {
@@ -179,6 +186,22 @@ impl WalletClient {
         };
         self.finish_preview(generation)?;
         Ok(preview)
+    }
+
+    /// Previews ordinary delivery and validates the alternative relayed batch.
+    ///
+    /// Both forms use the same account status and expiration. Only the ordinary
+    /// form is emulated and returned. Signing still fetches fresh state.
+    pub async fn preview_transfer_pair(
+        &self,
+        request: SendPreviewRequest,
+        gasless_messages: Vec<SendMessage>,
+    ) -> Result<SendPreview, WalletClientError> {
+        validate_sign_intent(&SendIntent {
+            expiration: request.intent.expiration.clone(),
+            messages: gasless_messages,
+        })?;
+        self.preview_send(request).await
     }
 
     /// Emulates an already signed external-message BOC without submitting it.
@@ -354,10 +377,8 @@ impl WalletClient {
             (generation, config, account_request)
         };
 
-        let _ = request
-            .intent
-            .exact_value_total()
-            .map_err(|_| self.preview_error(generation, WalletClientError::InvalidSendRequest))?;
+        validate_sign_intent(&request.intent)
+            .map_err(|error| self.preview_error(generation, error))?;
         let account = self
             .execute_tracked_preview_request(generation, &account_request)
             .await?

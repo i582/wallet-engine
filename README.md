@@ -1123,6 +1123,13 @@ empty because the signed BOC remains opaque; `messageBocBase64` is the exact
 input BOC. Preview ignores the operation ID and `force`, so the same request can
 be passed to `sendBoc` after approval.
 
+When the relayer needs a distinct message batch, call
+`preview_transfer_pair(request, gasless_messages)` in Rust or C++. The engine
+validates the alternative batch locally and uses the same account status and
+expiration for both forms. It emulates the ordinary batch and returns its
+`SendPreview`. For identical batches, call `preview_send` once. Signing still
+fetches fresh state.
+
 `previewSignMessage` validates a sign-only intent from fresh public state. It
 does not report wallet-paid fees because a relayer supplies the inbound TON.
 
