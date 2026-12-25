@@ -176,8 +176,8 @@ pub(super) fn apply_refreshed_activity_page(state: &mut State, page: ActivityPag
 pub(super) fn build_refresh_requests(
     config: &WalletClientConfig,
     account_id: HttpRequestId,
-    activity_id: HttpRequestId,
-) -> Result<(HttpRequest, HttpRequest), WalletClientError> {
+    activity_id: Option<HttpRequestId>,
+) -> Result<(HttpRequest, Option<HttpRequest>), WalletClientError> {
     Ok((
         build_toncenter_v2_request(
             config,
@@ -185,12 +185,16 @@ pub(super) fn build_refresh_requests(
             "getAddressInformation",
             &[("address", config.address.as_str())],
         )?,
-        build_toncenter_v2_request(
-            config,
-            activity_id,
-            "getTransactions",
-            &[("address", config.address.as_str()), ("limit", "10")],
-        )?,
+        activity_id
+            .map(|id| {
+                build_toncenter_v2_request(
+                    config,
+                    id,
+                    "getTransactions",
+                    &[("address", config.address.as_str()), ("limit", "10")],
+                )
+            })
+            .transpose()?,
     ))
 }
 

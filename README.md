@@ -581,7 +581,13 @@ returns `Shutdown`.
 
 ### Refresh account and activity
 
-Account and activity requests run concurrently. The engine waits for both, then
+Use `refreshAccount()` (`refresh_account` in Rust) when the host loads its own
+history. It runs the same best-effort pending-send recovery as `refresh()`,
+then reloads the account without fetching a page of activity. The outcome
+reflects the account request. The two methods share cancellation and a new
+refresh supersedes the previous one.
+
+With `refresh()`, account and activity requests run concurrently. The engine waits for both, then
 publishes the account and activity resource states separately. An HTTP or
 provider failure is stored as `ResourceState.error`; it does not turn the whole
 call into a thrown `WalletClientError`.

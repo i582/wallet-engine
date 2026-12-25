@@ -99,6 +99,8 @@ impl WalletStatuslessHost for Relay {
                 json!([])
             };
             ("executed", json!({"transactions": transactions}))
+        } else if request.url.contains("/api/v2/getTransactions?") {
+            ("activity", json!({"ok": true, "result": []}))
         } else if request.url.contains("/api/v3/pendingTransactions?") {
             ("pending", json!({"transactions": []}))
         } else if request.url.contains("/api/v3/walletStates?") {
@@ -263,6 +265,52 @@ fn submitted_relay(sync_time: u64, indexed_on: Option<usize>) -> Arc<Relay> {
     provider.indexed_on = indexed_on;
     provider.calls.get_mut().expect("calls").clear();
     relay
+}
+
+#[test]
+fn account_refresh_confirms_with_one_lookup_and_one_balance_request() {
+    let relay = submitted_relay(1_800_000_010, Some(1));
+    let client = relay.client();
+    let activity = client.snapshot().expect("snapshot").activity;
+    let update = block_on(client.refresh_account()).expect("account refresh");
+    assert_eq!(
+        update.outcome,
+        wallet_engine::WalletOperationOutcome::Completed
+    );
+    assert_eq!(update.snapshot.send.phase, SendPhase::Confirmed);
+    assert_eq!(update.snapshot.activity, activity);
+    assert_eq!(
+        update.snapshot.account.expect("account").sync_utime,
+        1_800_000_010
+    );
+    assert_eq!(*relay.calls.lock().expect("calls"), ["executed", "account"]);
+    assert_eq!(relay.platform.secret_read_count(), 1);
+
+    let restarted = relay.client();
+    assert_eq!(
+        block_on(restarted.resolve_pending())
+            .expect("stored evidence")
+            .phase,
+        SendPhase::Confirmed
+    );
+    assert_eq!(*relay.calls.lock().expect("calls"), ["executed", "account"]);
+}
+
+#[test]
+fn account_refresh_preserves_activity_loaded_by_a_full_refresh() {
+    let relay = Relay::new("active", Ok(()));
+    let client = relay.client();
+    let full = block_on(client.refresh()).expect("full refresh");
+    assert_eq!(
+        full.snapshot.activity.resource.phase,
+        wallet_engine::ResourcePhase::Ready
+    );
+    let account = block_on(client.refresh_account()).expect("account refresh");
+    assert_eq!(account.snapshot.activity, full.snapshot.activity);
+    assert_eq!(
+        *relay.calls.lock().expect("calls"),
+        ["account", "activity", "account"]
+    );
 }
 
 #[test]

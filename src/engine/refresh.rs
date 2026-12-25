@@ -22,6 +22,21 @@ impl WalletClient {
     /// the other fails, which produces [`WalletOperationOutcome::PartiallyCompleted`].
     /// A newer refresh supersedes the older refresh and cancels its host requests.
     pub async fn refresh(&self) -> Result<WalletUpdate, WalletClientError> {
+        self.refresh_resources(true).await
+    }
+
+    /// Recovers pending sends and refreshes the account without fetching activity.
+    /// Shares cancellation and supersession with [`Self::refresh`].
+    pub async fn refresh_account(&self) -> Result<WalletUpdate, WalletClientError> {
+        self.refresh_resources(false).await
+    }
+}
+
+impl WalletClient {
+    async fn refresh_resources(
+        &self,
+        with_activity: bool,
+    ) -> Result<WalletUpdate, WalletClientError> {
         // A client has no runtime of its own, so startup recovery is driven by
         // the first host-polled async operation. Resolution failure must not
         // prevent the independent read-only refresh from proceeding.
@@ -33,7 +48,9 @@ impl WalletClient {
 
             let config = state.config.clone();
             let account_id = state.allocate_request_id()?;
-            let activity_id = state.allocate_request_id()?;
+            let activity_id = with_activity
+                .then(|| state.allocate_request_id())
+                .transpose()?;
 
             let requests = build_refresh_requests(&config, account_id, activity_id)?;
 
@@ -43,18 +60,24 @@ impl WalletClient {
                 .ok_or(WalletClientError::IdentifierExhausted)?;
             let generation = state.refresh_generation;
 
+            let mut request_ids = vec![account_id];
+            request_ids.extend(activity_id);
             let mut previous_request_ids = state
                 .active_refresh
-                .replace((generation, vec![account_id, activity_id]))
+                .replace((generation, request_ids))
                 .map(|active| active.1)
                 .unwrap_or_default();
-            if let Some((_, page_request_id)) = state.active_pagination.take() {
-                previous_request_ids.push(page_request_id);
+            if with_activity {
+                if let Some((_, page_request_id)) = state.active_pagination.take() {
+                    previous_request_ids.push(page_request_id);
+                }
+                state.snapshot.activity.resource = ResourceState::loading();
+                state.snapshot.activity.pagination_resource = ResourceState::idle();
+            } else {
+                mark_loading_cancelled(&mut state.snapshot.activity.resource);
             }
 
             state.snapshot.account_resource = ResourceState::loading();
-            state.snapshot.activity.resource = ResourceState::loading();
-            state.snapshot.activity.pagination_resource = ResourceState::idle();
             state.next_revision()?;
 
             (generation, requests, previous_request_ids)
@@ -64,17 +87,19 @@ impl WalletClient {
             self.transport.cancel(request_id).await;
         }
 
-        let (account, activity) = join(
-            self.transport.execute(&requests.0),
-            self.transport.execute(&requests.1),
-        )
+        let (account, activity) = join(self.transport.execute(&requests.0), async {
+            let request = requests.1.as_ref()?;
+            Some(self.transport.execute(request).await)
+        })
         .await;
 
         let account = account.and_then(|body| parse_account(&body));
         self.publish_refresh_component(generation, RefreshValue::Account(account))?;
 
-        let activity = activity.and_then(|body| parse_activity(&body, PAGE_SIZE));
-        self.publish_refresh_component(generation, RefreshValue::Activity(activity))?;
+        if let Some(activity) = activity {
+            let activity = activity.and_then(|body| parse_activity(&body, PAGE_SIZE));
+            self.publish_refresh_component(generation, RefreshValue::Activity(activity))?;
+        }
 
         let mut state = self.lock()?;
         if !state.is_current(OperationFamily::Refresh, generation) {
@@ -83,23 +108,22 @@ impl WalletClient {
 
         state.active_refresh = None;
 
-        let failed = [
-            &state.snapshot.account_resource,
-            &state.snapshot.activity.resource,
-        ]
-        .into_iter()
-        .filter(|resource| resource.phase == ResourcePhase::Failed)
-        .count();
-
-        let outcome = match failed {
-            0 => WalletOperationOutcome::Completed,
-            2 => WalletOperationOutcome::Failed,
+        let account_failed = state.snapshot.account_resource.phase == ResourcePhase::Failed;
+        let activity_failed =
+            with_activity && state.snapshot.activity.resource.phase == ResourcePhase::Failed;
+        let outcome = match (account_failed, activity_failed) {
+            (false, false) => WalletOperationOutcome::Completed,
+            (true, _) if !with_activity => WalletOperationOutcome::Failed,
+            (true, true) => WalletOperationOutcome::Failed,
             _ => WalletOperationOutcome::PartiallyCompleted,
         };
 
         Ok(update(outcome, 0, &state))
     }
+}
 
+#[uniffi::export]
+impl WalletClient {
     /// Cancels the active refresh and requests cancellation of its provider requests.
     ///
     /// This method has no effect when no refresh is active.
