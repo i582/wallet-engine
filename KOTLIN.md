@@ -118,6 +118,30 @@ Pass the words exactly as you would pass them to `importWallet`. Only
 `ROTATION` phrases can be imported; `TON` and `BIP39` are detection only and
 the engine derives no keys from them.
 
+## Handle fee previews
+
+Finish the loading state for every result of `previewSend`, `previewSendBoc`
+or `previewTransferPair`, including thrown errors. A false `traceSucceeded`
+can accompany a usable fee estimate. Switch on `traceStatus` to distinguish
+the cases.
+
+```kotlin
+val emulation = preview.emulation
+when (emulation.traceStatus) {
+    EmulationTraceStatus.OK -> showFee(emulation.walletFeesNanograms)
+    EmulationTraceStatus.OK_NO_GAS -> showFeeWithWarning(
+        emulation.walletFeesNanograms,
+        emulation.transactions.filterNot { it.succeeded },
+    )
+    EmulationTraceStatus.FAILED -> showTraceError()
+    EmulationTraceStatus.INCOMPLETE -> offerRetry()
+}
+```
+
+The skipped transactions can include an excess payment or notification.
+Verify the intended contract action separately before allowing submission.
+Use the generated Kotlin bindings and native library from the same build.
+
 ## Prepare key rotation
 
 Create a new signing half and the signed Wallet rev00 request:

@@ -11,9 +11,10 @@ use crate::domain::bounded_diagnostic;
 use crate::transport::build_toncenter_url;
 use crate::types::Boc;
 use crate::{
-    Base64Hash, DomainError, ErrorCategory, ErrorCode, HttpHeader, HttpMethod, HttpRequest,
-    HttpRequestId, NonEmptyString, RetryAdvice, SendEmulation, SendEmulationAction,
-    SendEmulationTransaction, TonAddressString, WalletClientConfig, WalletClientError,
+    Base64Hash, DomainError, EmulationTraceStatus, ErrorCategory, ErrorCode, HttpHeader,
+    HttpMethod, HttpRequest, HttpRequestId, NonEmptyString, RetryAdvice, SendEmulation,
+    SendEmulationAction, SendEmulationTransaction, TonAddressString, WalletClientConfig,
+    WalletClientError,
 };
 
 #[derive(Debug)]
@@ -108,6 +109,9 @@ pub(super) fn parse_emulation(
         .map(parse_action)
         .collect::<Result<Vec<_>, _>>()?;
 
+    let wallet_succeeded = transaction_succeeded(wallet, true);
+    let mut failed = !wallet_succeeded || actions.iter().any(|action| !action.succeeded);
+    let mut has_no_gas = false;
     let mut transactions = response
         .transactions
         .iter()
@@ -117,9 +121,21 @@ pub(super) fn parse_emulation(
                     invalid_response(format!("invalid emulated transaction account: {error}"))
                 })?;
             let is_root = hash == &response.trace.tx_hash;
+            let succeeded = if is_root {
+                wallet_succeeded
+            } else {
+                transaction_succeeded(transaction, false)
+            };
+            if !is_root && !succeeded {
+                if skipped_for_no_gas(&transaction.description) {
+                    has_no_gas = true;
+                } else {
+                    failed = true;
+                }
+            }
             Ok(SendEmulationTransaction {
                 account,
-                succeeded: transaction_succeeded(transaction, is_root),
+                succeeded,
                 is_root,
             })
         })
@@ -131,13 +147,15 @@ pub(super) fn parse_emulation(
             .then_with(|| left.account.as_str().cmp(right.account.as_str()))
     });
 
-    let wallet_succeeded = transaction_succeeded(wallet, true);
-
-    let trace_succeeded = response
-        .transactions
-        .values()
-        .all(|transaction| transaction_succeeded(transaction, false))
-        && actions.iter().all(|action| action.succeeded);
+    let trace_status = if failed {
+        EmulationTraceStatus::Failed
+    } else if response.is_incomplete {
+        EmulationTraceStatus::Incomplete
+    } else if has_no_gas {
+        EmulationTraceStatus::OkNoGas
+    } else {
+        EmulationTraceStatus::Ok
+    };
 
     Ok(EvaluatedEmulation {
         summary: SendEmulation {
@@ -147,8 +165,9 @@ pub(super) fn parse_emulation(
             transaction_count,
             actions,
             transactions,
-            trace_succeeded,
+            trace_succeeded: !failed && !has_no_gas,
             is_incomplete: response.is_incomplete,
+            trace_status,
         },
         wallet_succeeded,
         compute_exit_code: wallet
@@ -207,6 +226,17 @@ fn parse_action(action: RawEmulationAction) -> Result<SendEmulationAction, Domai
     })
 }
 
+fn skipped_for_no_gas(description: &EmulatedTransactionDescription) -> bool {
+    description.aborted.is_some()
+        && description.action.is_none()
+        && description.compute_ph.as_ref().is_some_and(|phase| {
+            phase.skipped == Some(true)
+                && phase.reason.as_deref() == Some("no_gas")
+                && phase.success != Some(true)
+                && phase.exit_code.is_none()
+        })
+}
+
 fn transaction_succeeded(transaction: &EmulatedTransaction, require_phases: bool) -> bool {
     if transaction.description.aborted != Some(false) {
         return false;
@@ -214,8 +244,11 @@ fn transaction_succeeded(transaction: &EmulatedTransaction, require_phases: bool
 
     let compute = transaction.description.compute_ph.as_ref();
     let action = transaction.description.action.as_ref();
-    let compute_succeeded =
-        compute.map(|phase| phase.success == Some(true) && matches!(phase.exit_code, Some(0 | 1)));
+    let compute_succeeded = compute.map(|phase| {
+        phase.skipped != Some(true)
+            && phase.success == Some(true)
+            && matches!(phase.exit_code, Some(0 | 1))
+    });
     let action_succeeded =
         action.map(|phase| phase.success == Some(true) && phase.result_code == Some(0));
 
@@ -288,6 +321,8 @@ struct EmulatedTransactionDescription {
 
 #[derive(Deserialize)]
 struct EmulatedComputePhase {
+    skipped: Option<bool>,
+    reason: Option<String>,
     success: Option<bool>,
     exit_code: Option<i32>,
 }
@@ -369,6 +404,122 @@ mod tests {
         assert_eq!(parsed.summary.transactions[1].account.as_str(), child);
         assert!(!parsed.summary.trace_succeeded);
         assert!(parsed.summary.is_incomplete);
+        assert_eq!(parsed.summary.trace_status, EmulationTraceStatus::Failed);
+    }
+
+    fn parse_trace(trace: &serde_json::Value) -> EvaluatedEmulation {
+        let source = TonAddressString::try_from(ADDRESS).expect("wallet address");
+        parse_emulation(&serde_json::to_vec(trace).expect("trace JSON"), &source)
+            .expect("valid emulation")
+    }
+
+    fn trace_with_excess() -> serde_json::Value {
+        serde_json::json!({
+            "mc_block_seqno": 17,
+            "trace": {"tx_hash": "root"},
+            "transactions": {
+                "root": transaction(ADDRESS, "11", false, true, true, 0, 0),
+                "excess": {
+                    "account": ADDRESS,
+                    "total_fees": "2",
+                    "description": {
+                        "aborted": true,
+                        "compute_ph": {"skipped": true, "reason": "no_gas"}
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn only_no_gas_children_keep_the_fee_quote_and_strict_failure_flags() {
+        let mut trace = trace_with_excess();
+        trace["transactions"]["notification"] = trace["transactions"]["excess"].clone();
+        let result = parse_trace(&trace);
+        assert!(result.wallet_succeeded);
+        let summary = result.summary;
+        assert_eq!(summary.trace_status, EmulationTraceStatus::OkNoGas);
+        assert!(!summary.trace_succeeded);
+        assert!(!summary.is_incomplete);
+        assert_eq!(summary.wallet_fees_nanograms, 11_u64.into());
+        assert_eq!(summary.trace_fees_nanograms, 15_u64.into());
+        assert_eq!(summary.transactions.len(), 3);
+        assert!(
+            summary
+                .transactions
+                .iter()
+                .all(|tx| tx.succeeded == tx.is_root)
+        );
+        let json = serde_json::to_value(&summary).expect("serialize preview");
+        assert_eq!(json["traceStatus"], "okNoGas");
+        assert_eq!(json["traceSucceeded"], false);
+    }
+
+    #[test]
+    fn no_gas_never_overrides_a_wallet_transaction_or_action_failure() {
+        let mut trace = trace_with_excess();
+        trace["transactions"]["root"] = trace["transactions"]["excess"].clone();
+        let rejected = parse_trace(&trace);
+        assert!(!rejected.wallet_succeeded);
+        assert_eq!(rejected.summary.trace_status, EmulationTraceStatus::Failed);
+
+        let mut mixed = trace_with_excess();
+        mixed["transactions"]["contract"] = transaction(ADDRESS, "7", true, false, false, 13, 0);
+        assert_eq!(
+            parse_trace(&mixed).summary.trace_status,
+            EmulationTraceStatus::Failed
+        );
+
+        let mut actions = trace_with_excess();
+        actions["actions"] = serde_json::json!([{
+            "action_id": base64::engine::general_purpose::STANDARD.encode([3_u8; 32]),
+            "type": "nft_transfer",
+            "success": false
+        }]);
+        assert_eq!(
+            parse_trace(&actions).summary.trace_status,
+            EmulationTraceStatus::Failed
+        );
+    }
+
+    #[test]
+    fn no_gas_requires_an_explicit_skip_without_conflicting_phase_results() {
+        use serde_json::json;
+        for compute in [
+            json!({"skipped": true, "reason": "no_state"}),
+            json!({"skipped": true}),
+            json!({"reason": "no_gas"}),
+            json!({"skipped": false, "reason": "no_gas"}),
+            json!({"skipped": true, "reason": "no_gas", "exit_code": 13}),
+            json!({"skipped": true, "reason": "no_gas", "success": true}),
+        ] {
+            let mut trace = trace_with_excess();
+            trace["transactions"]["excess"]["description"]["compute_ph"] = compute;
+            assert_eq!(
+                parse_trace(&trace).summary.trace_status,
+                EmulationTraceStatus::Failed
+            );
+        }
+        let mut trace = trace_with_excess();
+        trace["transactions"]["excess"]["description"]["action"] =
+            json!({"success": false, "result_code": 37});
+        assert_eq!(
+            parse_trace(&trace).summary.trace_status,
+            EmulationTraceStatus::Failed
+        );
+    }
+
+    #[test]
+    fn incomplete_traces_do_not_report_either_ok_status() {
+        let mut trace = trace_with_excess();
+        trace["is_incomplete"] = true.into();
+        let summary = parse_trace(&trace).summary;
+        assert_eq!(summary.trace_status, EmulationTraceStatus::Incomplete);
+        assert!(!summary.trace_succeeded);
+        trace["transactions"]["excess"] = transaction(ADDRESS, "2", false, true, true, 0, 0);
+        let summary = parse_trace(&trace).summary;
+        assert_eq!(summary.trace_status, EmulationTraceStatus::Incomplete);
+        assert!(summary.trace_succeeded);
     }
 
     #[test]
@@ -400,6 +551,7 @@ mod tests {
         .expect("fixture must parse");
 
         assert_eq!(parsed.summary.actions.len(), 1);
+        assert_eq!(parsed.summary.trace_status, EmulationTraceStatus::Ok);
         let action = &parsed.summary.actions[0];
         assert_eq!(action.kind.as_str(), "ton_transfer");
         assert!(action.succeeded);
@@ -514,6 +666,8 @@ mod tests {
             description: EmulatedTransactionDescription {
                 aborted: Some(false),
                 compute_ph: compute.map(|(success, exit_code)| EmulatedComputePhase {
+                    skipped: Some(false),
+                    reason: None,
                     success: Some(success),
                     exit_code: Some(exit_code),
                 }),

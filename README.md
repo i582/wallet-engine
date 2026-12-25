@@ -772,9 +772,21 @@ flowchart TD
     class EmulationFailed,NotAccepted,Rejected,FeeBalance callError;
 ```
 
-Child transaction failures can make `traceSucceeded` false without rejecting
-the preview. Only failure of the source wallet transaction produces
-`EmulationRejected`.
+Use `SendEmulation.traceStatus` (`trace_status` in Rust) to finish fee loading.
+Only failure of the source wallet transaction produces `EmulationRejected`.
+
+| JSON status | Meaning |
+| --- | --- |
+| `ok` | Complete trace. All reported transactions and actions succeeded. |
+| `okNoGas` | Complete trace. Only child transactions with `compute_ph.skipped = true` and `reason = "no_gas"` failed. All reported actions succeeded. |
+| `failed` | A different transaction failure or a failed high-level action was observed, even if other messages are unresolved. |
+| `incomplete` | Toncenter still has unresolved messages and no failure other than a possible `no_gas` skip is known. |
+
+An excess payment or notification can skip execution after the intended
+contract call succeeds. For `okNoGas`, the fee estimate is available and
+`traceSucceeded` stays false. Check the unsuccessful entries in `transactions`
+before treating them as optional. A skipped call can also be required by
+the operation. See the [Kotlin example](KOTLIN.md#handle-fee-previews).
 
 ### Sign and submit a transfer
 

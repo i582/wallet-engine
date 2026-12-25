@@ -176,6 +176,8 @@ export interface SendEmulationTransaction {
   readonly isRoot: boolean
 }
 
+export type EmulationTraceStatus = "ok" | "okNoGas" | "failed" | "incomplete"
+
 export interface SendEmulation {
   readonly mcBlockSeqno: number
   readonly walletFeesNanograms: string
@@ -185,6 +187,7 @@ export interface SendEmulation {
   readonly transactions: SendEmulationTransaction[]
   readonly traceSucceeded: boolean
   readonly isIncomplete: boolean
+  readonly traceStatus: EmulationTraceStatus
 }
 
 export interface ActivityList {

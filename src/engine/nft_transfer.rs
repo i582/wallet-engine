@@ -304,6 +304,7 @@ mod tests {
                 }],
                 trace_succeeded: true,
                 is_incomplete: false,
+                trace_status: crate::EmulationTraceStatus::Ok,
             },
         }
     }

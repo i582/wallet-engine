@@ -412,6 +412,22 @@ pub struct SendSnapshot {
     pub resolution: Option<ResolutionInfo>,
 }
 
+/// Outcome of the emulated trace for fee display, independent of submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Enum)]
+#[serde(rename_all = "camelCase")]
+pub enum EmulationTraceStatus {
+    /// The trace is complete and all reported transactions and actions succeeded.
+    Ok,
+    /// Only child transactions skipped for `no_gas` failed in a complete trace.
+    /// Their accounts are available in the unsuccessful transaction entries.
+    /// This does not establish that a particular contract call was delivered.
+    OkNoGas,
+    /// A transaction failed for another reason or a reported action failed.
+    Failed,
+    /// Some messages are unresolved and no other failure is known.
+    Incomplete,
+}
+
 /// A bounded summary of the Toncenter trace emulated before authorization.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
@@ -432,13 +448,13 @@ pub struct SendEmulation {
     /// Toncenter deployment does not recognize the corresponding high-level action.
     #[serde(default)]
     pub transactions: Vec<SendEmulationTransaction>,
-    /// Whether every returned transaction completed without an observed phase failure.
-    ///
-    /// A false value does not by itself block submission. A recipient can
-    /// reject or bounce after the source wallet transaction succeeds.
+    /// Strict success of all observed transactions and actions, regardless of completeness.
+    /// Remains false for `OkNoGas`.
     pub trace_succeeded: bool,
     /// Whether Toncenter reports that the trace still has unresolved messages.
     pub is_incomplete: bool,
+    /// Distinguishes a complete `no_gas`-only trace from other failures.
+    pub trace_status: EmulationTraceStatus,
 }
 
 /// One account transaction observed in an emulated message trace.

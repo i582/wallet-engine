@@ -6,6 +6,7 @@ This file records user-visible changes to Wallet Engine.
 
 ### Added
 
+- Added `SendEmulation.trace_status` to distinguish complete traces with only `no_gas` skips in child transactions from other failures and incomplete traces. The strict `trace_succeeded` flag stays false for these skips.
 - Added `WalletClient::preview_transfer_pair` to validate a distinct gasless batch and quote the ordinary transfer with one account read.
 - Added `WalletClient::refresh_account` for hosts that load their own transaction history. It refreshes the account and runs pending-send recovery without requesting activity.
 - Added `WalletClient::send_transfer_pair` and `WalletTransferPairHost` for services that choose between external and relayed delivery. Both messages share one account lookup, sequence number and expiration. The engine journals the external BOC before submitting the pair in one callback.

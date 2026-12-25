@@ -496,8 +496,10 @@ describe("TON Connect wallet runtime", () => {
             traceFeesNanograms: "18",
             transactionCount: 2,
             actions: [],
+            transactions: [],
             traceSucceeded: true,
             isIncomplete: false,
+            traceStatus: "ok",
           },
         }
       },
