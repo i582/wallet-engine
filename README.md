@@ -1088,6 +1088,12 @@ from the fresh Toncenter account response. It does not trust the device clock.
 A short duration can expire before inclusion. A long duration leaves the
 signed message valid for longer.
 
+For active WalletTg transfers the engine reads the 32-bit `seqno` following
+the 8-bit revision in the fresh `getAddressInformation` data. It uses the
+`seqno` getter when the wallet code is unrecognized, the prefix is unavailable,
+or a previous transfer requires resolution. A send never reuses the sequence
+number from a preview.
+
 `previewSend` does these steps:
 
 1. loads a fresh account state and sequence number.

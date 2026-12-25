@@ -10,10 +10,12 @@ use futures::future::poll_fn;
 use serde_json::{Value, json};
 use ton::block_tlb::{CommonMsgInfoInt, Msg, Tx, TxDescr, TxDescrOrd, TxMsgs};
 use ton::tep::snake_data::SnakeData;
-use ton::ton_core::cell::TonCell;
+use ton::ton_core::cell::{TonCell, TonHash};
 use ton::ton_core::traits::tlb::TLB;
 use ton::ton_core::types::TonAddress;
-use ton::ton_wallet::WalletExtMsgBody;
+use ton::ton_wallet::{
+    WALLET_SUBWALLET_ID_DEFAULT_TESTNET, WalletData, WalletExtMsgBody, WalletVersion,
+};
 use wallet_engine::{
     HttpHeader, HttpHostError, HttpHostErrorKind, HttpRequest, HttpRequestId, HttpResponse,
     JournalCompareExchange, JournalCompareExchangeResult, JournalHostError, JournalHostErrorKind,
@@ -374,6 +376,14 @@ impl ScenarioHttpHost {
             "balance": state.wallet.balance_nanograms,
             "state": state.wallet.status,
         });
+        if state.wallet.with_wallet_data {
+            let key = TonHash::from_slice(&test_wallet().public_key()).expect("test wallet key");
+            let mut data = WalletData::new(WALLET_SUBWALLET_ID_DEFAULT_TESTNET, key);
+            data.seqno = state.wallet.seqno;
+            let code = WalletVersion::get_code(WalletVersion::Wallet).expect("wallet code");
+            account["code"] = json!(code.to_boc_base64().expect("code BOC"));
+            account["data"] = json!(data.to_boc_base64().expect("data BOC"));
+        }
         if let Some(sync_utime) = state.wallet.sync_utime {
             account["sync_utime"] = json!(sync_utime);
         }
@@ -562,6 +572,9 @@ impl ScenarioHttpHost {
         let comment = decode_submitted_comment(&body)?;
 
         let mut state = lock(&self.state);
+        if state.wallet.with_wallet_data {
+            assert_eq!(body.msg_seqno, state.wallet.seqno);
+        }
         state.submitted_message = Some(SubmittedMessage {
             contains_state_init: message.state_init().is_some(),
             send_modes: body.msgs_modes,

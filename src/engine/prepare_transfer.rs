@@ -11,7 +11,7 @@ use crate::{
 
 use super::WalletClient;
 use super::expiration::resolve_send_expiration;
-use super::provider::parse_account;
+use super::provider::parse_send_account;
 use super::send_http::{build_seqno_request, parse_seqno};
 use super::send_state::SensitiveBytes;
 use super::state::{OperationFamily, ensure_running};
@@ -72,7 +72,7 @@ impl WalletClient {
     ) -> Result<PreparedTransfer, WalletClientError> {
         let (send_request, alternatives) = request.into_send_request()?;
 
-        let (generation, config, expected_source, account_request, seqno_request, secret_request) = {
+        let (generation, config, expected_source, account_request, seqno_id, secret_request) = {
             let mut state = self.lock()?;
             ensure_running(&state)?;
             let secret_ref = state
@@ -97,7 +97,7 @@ impl WalletClient {
                 "getAddressInformation",
                 &[("address", config.address.as_str())],
             )?;
-            let seqno_request = build_seqno_request(&config, state.allocate_request_id()?)?;
+            let seqno_id = state.allocate_request_id()?;
             state.active_resolution = Some((generation, Vec::new()));
 
             (
@@ -105,7 +105,7 @@ impl WalletClient {
                 config,
                 expected_source,
                 account_request,
-                seqno_request,
+                seqno_id,
                 ProtectedSecretRead {
                     secret_ref,
                     reason: SecretAccessReason::SignTransfer,
@@ -114,12 +114,12 @@ impl WalletClient {
             )
         };
 
-        let account = match self
+        let (account, account_seqno) = match self
             .execute_tracked_standalone_resolution_request(generation, &account_request)
             .await
         {
             Ok(result) => result
-                .and_then(|body| parse_account(&body))
+                .and_then(|body| parse_send_account(&body))
                 .map_err(|error| {
                     self.fail_transfer_preparation(generation, error.developer_message)
                 })?,
@@ -140,23 +140,22 @@ impl WalletClient {
             return Err(error);
         }
 
-        let seqno = match account.status {
-            AccountStatus::Active => match self
-                .execute_tracked_standalone_resolution_request(generation, &seqno_request)
-                .await
-            {
-                Ok(result) => result
+        let seqno = match (account.status, account_seqno) {
+            (AccountStatus::Active, Some(seqno)) => seqno,
+            (AccountStatus::Active, None) => {
+                let request = build_seqno_request(&config, seqno_id).map_err(|error| {
+                    self.fail_transfer_preparation(generation, error.to_string())
+                })?;
+                self.execute_tracked_standalone_resolution_request(generation, &request)
+                    .await
+                    .inspect_err(|_| self.discard_transfer_preparation(generation))?
                     .and_then(|body| parse_seqno(&body))
                     .map_err(|error| {
                         self.fail_transfer_preparation(generation, error.developer_message)
-                    })?,
-                Err(error) => {
-                    self.discard_transfer_preparation(generation);
-                    return Err(error);
-                }
-            },
-            AccountStatus::Nonexistent | AccountStatus::Uninitialized => 0,
-            status @ (AccountStatus::Frozen | AccountStatus::Unknown) => {
+                    })?
+            }
+            (AccountStatus::Nonexistent | AccountStatus::Uninitialized, _) => 0,
+            (status @ (AccountStatus::Frozen | AccountStatus::Unknown), _) => {
                 self.discard_transfer_preparation(generation);
                 return Err(WalletClientError::SendAccountUnavailable { status });
             }

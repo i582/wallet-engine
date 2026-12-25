@@ -9,9 +9,10 @@ use serde_json::Value;
 use std::str::FromStr;
 use ton::block_tlb::{CommonMsgInfo, Msg as TonMessage, Tx, TxDescr};
 use ton::tep::snake_data::SnakeData;
-use ton::ton_core::cell::TonCell;
+use ton::ton_core::cell::{CellType, TonCell};
 use ton::ton_core::traits::tlb::TLB;
 use ton::ton_core::types::TonAddress;
+use ton::ton_wallet::WalletVersion;
 
 use crate::domain::bounded_diagnostic;
 use crate::{
@@ -35,6 +36,10 @@ struct Account {
     #[serde(default)]
     state: String,
     sync_utime: u64,
+    #[serde(default)]
+    code: Value,
+    #[serde(default)]
+    data: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,7 +178,37 @@ pub(crate) struct ActivityPage {
 }
 
 pub(crate) fn parse_account(body: &[u8]) -> Result<AccountSnapshot, DomainError> {
+    account_snapshot(&decode_envelope(body)?)
+}
+
+pub(super) fn parse_send_account(
+    body: &[u8],
+) -> Result<(AccountSnapshot, Option<u32>), DomainError> {
     let account: Account = decode_envelope(body)?;
+    let snapshot = account_snapshot(&account)?;
+    let seqno = if snapshot.status == AccountStatus::Active {
+        wallet_seqno(&account)
+    } else {
+        None
+    };
+    Ok((snapshot, seqno))
+}
+
+fn wallet_seqno(account: &Account) -> Option<u32> {
+    let code = TonCell::from_boc_base64(account.code.as_str()?).ok()?;
+    if &code != WalletVersion::get_code(WalletVersion::Wallet).ok()? {
+        return None;
+    }
+    let data = TonCell::from_boc_base64(account.data.as_str()?).ok()?;
+    if data.cell_type() != CellType::Ordinary {
+        return None;
+    }
+    let mut parser = data.parser();
+    parser.seek_bits(8).ok()?;
+    parser.read_num::<u32>(32).ok()
+}
+
+fn account_snapshot(account: &Account) -> Result<AccountSnapshot, DomainError> {
     let balance_nanograms = parse_unsigned_decimal(&account.balance, "account balance")?.into();
 
     let status = match account.state.as_str() {
@@ -558,13 +593,73 @@ mod tests {
     use ton::ton_core::cell::TonCell;
     use ton::ton_core::traits::tlb::TLB;
 
-    use super::{parse_account, parse_activity};
+    use ton::ton_wallet::WalletVersion;
+
+    use super::{parse_account, parse_activity, parse_send_account};
     use crate::{
         AccountStatus, ActivityDirection, ActivityStatus, ErrorCategory, ErrorCode, RetryAdvice,
         UnsignedDecimalString,
     };
 
     const ADDRESS: &str = "0:0000000000000000000000000000000000000000000000000000000000000001";
+
+    fn wallet_code() -> String {
+        WalletVersion::get_code(WalletVersion::Wallet)
+            .expect("WalletTg code")
+            .to_boc_base64()
+            .expect("code BOC")
+    }
+
+    #[test]
+    fn reads_seqno_after_the_revision_without_decoding_the_tail() {
+        for (revision, seqno) in [(0_u8, 0_u32), (1, 0x8123_4567), (255, u32::MAX)] {
+            let mut data = TonCell::builder();
+            data.write_num(&revision, 8).expect("revision");
+            data.write_num(&seqno, 32).expect("seqno");
+            if revision != 0 {
+                data.write_bit(true).expect("new field");
+                data.write_ref(TonCell::empty().clone())
+                    .expect("new reference");
+            }
+            let data = data.build().expect("data").to_boc_base64().expect("BOC");
+            let body = encode(json!({"ok": true, "result": {
+                "balance": "42", "state": "active", "sync_utime": 123,
+                "code": wallet_code(), "data": data
+            }}));
+            let (snapshot, parsed) = parse_send_account(&body).expect("account");
+            assert_eq!(parsed, Some(seqno));
+            assert_eq!(snapshot, parse_account(&body).expect("public snapshot"));
+        }
+    }
+
+    #[test]
+    fn unusable_wallet_fields_leave_the_getter_available() {
+        let mut data = TonCell::builder();
+        data.write_num(&0_u64, 39).expect("truncated seqno");
+        let short = data.build().expect("data").to_boc_base64().expect("BOC");
+        let valid = 42_u64.to_boc_base64().expect("complete prefix");
+        for extra in [
+            json!({}),
+            json!({"code": wallet_code(), "data": short}),
+            json!({"code": wallet_code(), "data": "invalid"}),
+            json!({"code": wallet_code(), "data": 42}),
+            json!({"code": null, "data": valid}),
+            json!({"code": "invalid", "data": valid}),
+            json!({"code": valid, "data": valid}),
+            json!({"code": wallet_code(), "data": valid, "state": "uninitialized"}),
+            json!({"code": wallet_code(), "data": valid, "state": "frozen"}),
+        ] {
+            let mut result = json!({"balance": 42, "state": "active", "sync_utime": 123});
+            result
+                .as_object_mut()
+                .expect("account")
+                .extend(extra.as_object().expect("fields").clone());
+            let body = encode(json!({"ok": true, "result": result}));
+            let (snapshot, parsed) = parse_send_account(&body).expect("account");
+            assert_eq!(parsed, None);
+            assert_eq!(snapshot, parse_account(&body).expect("public snapshot"));
+        }
+    }
 
     #[test]
     fn parses_every_account_status_and_numeric_balance_shape() {

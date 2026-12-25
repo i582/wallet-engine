@@ -13,7 +13,7 @@ use crate::{
 use super::WalletClient;
 use super::emulation::{build_emulation_request, is_message_not_accepted, parse_emulation};
 use super::expiration::resolve_send_expiration;
-use super::provider::parse_account;
+use super::provider::{parse_account, parse_send_account};
 use super::send_http::{build_seqno_request, parse_seqno};
 use super::state::{OperationFamily, ensure_running};
 
@@ -29,14 +29,7 @@ impl WalletClient {
         &self,
         request: SendPreviewRequest,
     ) -> Result<SendPreview, WalletClientError> {
-        let (
-            generation,
-            config,
-            expected_source,
-            account_request,
-            seqno_request,
-            emulation_request_id,
-        ) = {
+        let (generation, config, expected_source, account_request, seqno_id, emulation_request_id) = {
             let mut state = self.lock()?;
             ensure_running(&state)?;
 
@@ -60,7 +53,7 @@ impl WalletClient {
                 "getAddressInformation",
                 &[("address", config.address.as_str())],
             )?;
-            let seqno_request = build_seqno_request(&config, state.allocate_request_id()?)?;
+            let seqno_id = state.allocate_request_id()?;
             let emulation_request_id = state.allocate_request_id()?;
 
             state.active_preview = Some((generation, Vec::new()));
@@ -70,15 +63,15 @@ impl WalletClient {
                 config,
                 expected_source,
                 account_request,
-                seqno_request,
+                seqno_id,
                 emulation_request_id,
             )
         };
 
-        let account = self
+        let (account, account_seqno) = self
             .execute_tracked_preview_request(generation, &account_request)
             .await?
-            .and_then(|body| parse_account(&body))
+            .and_then(|body| parse_send_account(&body))
             .map_err(|error| {
                 self.preview_error(
                     generation,
@@ -106,27 +99,9 @@ impl WalletClient {
             ));
         }
 
-        let seqno = match account.status {
-            AccountStatus::Active => self
-                .execute_tracked_preview_request(generation, &seqno_request)
-                .await?
-                .and_then(|body| parse_seqno(&body))
-                .map_err(|error| {
-                    self.preview_error(
-                        generation,
-                        WalletClientError::SendPreviewFailed {
-                            diagnostic: bounded_diagnostic(error.developer_message),
-                        },
-                    )
-                })?,
-            AccountStatus::Nonexistent | AccountStatus::Uninitialized => 0,
-            status @ (AccountStatus::Frozen | AccountStatus::Unknown) => {
-                return Err(self.preview_error(
-                    generation,
-                    WalletClientError::SendAccountUnavailable { status },
-                ));
-            }
-        };
+        let seqno = self
+            .preview_seqno(generation, &config, seqno_id, account.status, account_seqno)
+            .await?;
 
         let provider_time = account.sync_utime;
         let valid_until = resolve_send_expiration(
@@ -217,14 +192,7 @@ impl WalletClient {
         &self,
         request: SendBocRequest,
     ) -> Result<SendPreview, WalletClientError> {
-        let (
-            generation,
-            config,
-            expected_source,
-            account_request,
-            seqno_request,
-            emulation_request_id,
-        ) = {
+        let (generation, config, expected_source, account_request, seqno_id, emulation_request_id) = {
             let mut state = self.lock()?;
             ensure_running(&state)?;
 
@@ -248,7 +216,7 @@ impl WalletClient {
                 "getAddressInformation",
                 &[("address", config.address.as_str())],
             )?;
-            let seqno_request = build_seqno_request(&config, state.allocate_request_id()?)?;
+            let seqno_id = state.allocate_request_id()?;
             let emulation_request_id = state.allocate_request_id()?;
 
             state.active_preview = Some((generation, Vec::new()));
@@ -258,7 +226,7 @@ impl WalletClient {
                 config,
                 expected_source,
                 account_request,
-                seqno_request,
+                seqno_id,
                 emulation_request_id,
             )
         };
@@ -273,10 +241,10 @@ impl WalletClient {
                 )
             })?;
 
-        let account = self
+        let (account, account_seqno) = self
             .execute_tracked_preview_request(generation, &account_request)
             .await?
-            .and_then(|body| parse_account(&body))
+            .and_then(|body| parse_send_account(&body))
             .map_err(|error| {
                 self.preview_error(
                     generation,
@@ -286,27 +254,9 @@ impl WalletClient {
                 )
             })?;
 
-        let seqno = match account.status {
-            AccountStatus::Active => self
-                .execute_tracked_preview_request(generation, &seqno_request)
-                .await?
-                .and_then(|body| parse_seqno(&body))
-                .map_err(|error| {
-                    self.preview_error(
-                        generation,
-                        WalletClientError::SendPreviewFailed {
-                            diagnostic: bounded_diagnostic(error.developer_message),
-                        },
-                    )
-                })?,
-            AccountStatus::Nonexistent | AccountStatus::Uninitialized => 0,
-            status @ (AccountStatus::Frozen | AccountStatus::Unknown) => {
-                return Err(self.preview_error(
-                    generation,
-                    WalletClientError::SendAccountUnavailable { status },
-                ));
-            }
-        };
+        let seqno = self
+            .preview_seqno(generation, &config, seqno_id, account.status, account_seqno)
+            .await?;
         if seqno != request.seqno {
             return Err(self.preview_error(
                 generation,
@@ -473,6 +423,44 @@ impl WalletClient {
 }
 
 impl WalletClient {
+    async fn preview_seqno(
+        &self,
+        generation: u64,
+        config: &WalletClientConfig,
+        id: HttpRequestId,
+        status: AccountStatus,
+        seqno: Option<u32>,
+    ) -> Result<u32, WalletClientError> {
+        match status {
+            AccountStatus::Active => {}
+            AccountStatus::Nonexistent | AccountStatus::Uninitialized => return Ok(0),
+            AccountStatus::Frozen | AccountStatus::Unknown => {
+                return Err(self.preview_error(
+                    generation,
+                    WalletClientError::SendAccountUnavailable { status },
+                ));
+            }
+        }
+
+        if let Some(seqno) = seqno {
+            return Ok(seqno);
+        }
+
+        let request = build_seqno_request(config, id)
+            .map_err(|error| self.preview_error(generation, error))?;
+        self.execute_tracked_preview_request(generation, &request)
+            .await?
+            .and_then(|body| parse_seqno(&body))
+            .map_err(|error| {
+                self.preview_error(
+                    generation,
+                    WalletClientError::SendPreviewFailed {
+                        diagnostic: bounded_diagnostic(error.developer_message),
+                    },
+                )
+            })
+    }
+
     async fn emulate_preview_boc(
         &self,
         generation: u64,

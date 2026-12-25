@@ -89,6 +89,61 @@ fn provider_account_failure_releases_the_preview_slot() {
 }
 
 #[test]
+fn preview_and_send_each_use_fresh_wallet_data_without_a_getter() {
+    scenario("the wallet advances between preview and signing")
+        .given(
+            wallet()
+                .active()
+                .balance(grams(10))
+                .seqno(7)
+                .with_wallet_data(),
+        )
+        .given(provider().seqno_fails(503))
+        .when(call(
+            "preview",
+            preview_send(send().to(own_address()).grams(1)),
+        ))
+        .then(result("preview").previewed())
+        .then(protected_secret_was_not_read())
+        .then(journal_is_empty())
+        .given(
+            wallet()
+                .active()
+                .balance(grams(9))
+                .seqno(8)
+                .with_wallet_data(),
+        )
+        .when(call("send", send().to(own_address()).grams(1)))
+        .then(result("send").submitted())
+        .run();
+}
+
+#[test]
+fn pending_resolution_requires_a_new_seqno_after_the_account_read() {
+    scenario("settling a prior send can invalidate the account response")
+        .given(
+            wallet()
+                .active()
+                .balance(grams(10))
+                .seqno(7)
+                .with_wallet_data(),
+        )
+        .when(call("first", send().to(own_address()).grams(1)))
+        .then(result("first").submitted())
+        .given(
+            wallet()
+                .active()
+                .balance(grams(9))
+                .seqno(8)
+                .with_wallet_data(),
+        )
+        .given(provider().seqno_fails(503))
+        .when(call("next", send().to(own_address()).grams(2)))
+        .then(error("next", send_failed("scripted seqno failure")))
+        .run();
+}
+
+#[test]
 fn provider_seqno_failure_releases_the_preview_slot() {
     scenario("preview reports an active wallet seqno provider failure")
         .given(wallet().active().balance(grams(10)).seqno(7))

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use super::client::WalletClient;
 use super::expiration::resolve_send_expiration;
 use super::prepare_transfer::TransferAlternatives;
-use super::provider::parse_account;
+use super::provider::parse_send_account;
 use super::resolution::ResolutionRequests;
 use super::send_http::{
     SendBocResponse, build_send_boc_request, build_seqno_request, is_explicit_send_rejection,
@@ -72,6 +72,28 @@ impl WalletClient {
 }
 
 impl WalletClient {
+    pub(super) async fn send_seqno(
+        &self,
+        generation: u64,
+        config: &WalletClientConfig,
+        id: HttpRequestId,
+        status: AccountStatus,
+        seqno: Option<u32>,
+    ) -> Result<u32, WalletClientError> {
+        if status != AccountStatus::Active {
+            return Ok(0);
+        }
+        if let Some(seqno) = seqno {
+            return Ok(seqno);
+        }
+        let request = build_seqno_request(config, id)
+            .map_err(|error| self.send_failed_error(generation, error.to_string()))?;
+        self.execute_tracked_send_request(generation, &request)
+            .await?
+            .and_then(|body| parse_seqno(&body))
+            .map_err(|error| self.send_failed_error(generation, error.developer_message))
+    }
+
     async fn send_signed(
         &self,
         request: SendRequest,
@@ -84,7 +106,7 @@ impl WalletClient {
             config,
             expected_source,
             account_request,
-            seqno_request,
+            seqno_id,
             resolution_request_ids,
             submit_request_id,
             journal_key,
@@ -116,7 +138,7 @@ impl WalletClient {
                 "getAddressInformation",
                 &[("address", config.address.as_str())],
             )?;
-            let seqno_request = build_seqno_request(&config, state.allocate_request_id()?)?;
+            let seqno_id = state.allocate_request_id()?;
             let resolution_request_ids = [
                 state.allocate_request_id()?,
                 state.allocate_request_id()?,
@@ -146,7 +168,7 @@ impl WalletClient {
                 config,
                 expected_source,
                 account_request,
-                seqno_request,
+                seqno_id,
                 resolution_request_ids,
                 submit_request_id,
                 journal_key,
@@ -173,13 +195,14 @@ impl WalletClient {
 
         // Fetch current account status before authorization. A stale cached status can produce
         // an invalid seqno or incorrectly include StateInit in the external message.
-        let account = self
+        let (account, account_seqno) = self
             .execute_tracked_send_request(generation, &account_request)
             .await?
-            .and_then(|body| parse_account(&body))
+            .and_then(|body| parse_send_account(&body))
             .map_err(|error| self.send_failed_error(generation, error.developer_message))?;
 
         let provider_time = account.sync_utime;
+        let account_seqno = account_seqno.filter(|_| pending.is_none());
 
         let journal_record = if let Some(pending) = pending {
             if request.force && pending.can_force_retry() {
@@ -246,14 +269,9 @@ impl WalletClient {
 
         // Active wallets require a fresh seqno for replay protection. A wallet that is not yet
         // deployed starts at seqno zero; the workflow rejects unsupported account states later.
-        let seqno = if account.status == AccountStatus::Active {
-            self.execute_tracked_send_request(generation, &seqno_request)
-                .await?
-                .and_then(|body| parse_seqno(&body))
-                .map_err(|error| self.send_failed_error(generation, error.developer_message))?
-        } else {
-            0
-        };
+        let seqno = self
+            .send_seqno(generation, &config, seqno_id, account.status, account_seqno)
+            .await?;
 
         let fresh = FreshSendAccount {
             status: account.status,

@@ -3,15 +3,12 @@
 use crate::transport::build_toncenter_v2_request;
 use crate::wallet::send::{FreshSendAccount, SendDirective, SendResolution, SendWorkflow};
 use crate::wallet::transfer::{derive_source, prepare_internal_signed_transfer};
-use crate::{
-    AccountStatus, SendPhase, SendRequest, SignMessageRequest, SignMessageResult, WalletClientError,
-};
+use crate::{SendPhase, SendRequest, SignMessageRequest, SignMessageResult, WalletClientError};
 
 use super::WalletClient;
 use super::expiration::resolve_send_expiration;
-use super::provider::parse_account;
+use super::provider::parse_send_account;
 use super::resolution::ResolutionRequests;
-use super::send_http::{build_seqno_request, parse_seqno};
 use super::send_state::SensitiveBytes;
 use super::state::{OperationFamily, ensure_running};
 use crate::wallet::send::pending_send_record;
@@ -38,7 +35,7 @@ impl WalletClient {
             config,
             expected_source,
             account_request,
-            seqno_request,
+            seqno_id,
             resolution_request_ids,
             journal_key,
             mut workflow,
@@ -68,7 +65,7 @@ impl WalletClient {
                 "getAddressInformation",
                 &[("address", config.address.as_str())],
             )?;
-            let seqno_request = build_seqno_request(&config, state.allocate_request_id()?)?;
+            let seqno_id = state.allocate_request_id()?;
             let resolution_request_ids = [
                 state.allocate_request_id()?,
                 state.allocate_request_id()?,
@@ -97,7 +94,7 @@ impl WalletClient {
                 config,
                 expected_source,
                 account_request,
-                seqno_request,
+                seqno_id,
                 resolution_request_ids,
                 journal_key,
                 workflow,
@@ -117,12 +114,13 @@ impl WalletClient {
             .transpose()
             .map_err(|error| self.send_workflow_error(generation, &error))?
             .flatten();
-        let account = self
+        let (account, account_seqno) = self
             .execute_tracked_send_request(generation, &account_request)
             .await?
-            .and_then(|body| parse_account(&body))
+            .and_then(|body| parse_send_account(&body))
             .map_err(|error| self.send_failed_error(generation, error.developer_message))?;
         let provider_time = account.sync_utime;
+        let account_seqno = account_seqno.filter(|_| pending.is_none());
 
         let journal_record = if let Some(pending) = pending {
             if send_request.force && pending.can_force_retry() {
@@ -165,14 +163,9 @@ impl WalletClient {
             return Err(error);
         }
 
-        let seqno = if account.status == AccountStatus::Active {
-            self.execute_tracked_send_request(generation, &seqno_request)
-                .await?
-                .and_then(|body| parse_seqno(&body))
-                .map_err(|error| self.send_failed_error(generation, error.developer_message))?
-        } else {
-            0
-        };
+        let seqno = self
+            .send_seqno(generation, &config, seqno_id, account.status, account_seqno)
+            .await?;
         let fresh = FreshSendAccount {
             status: account.status,
             seqno,

@@ -96,6 +96,7 @@ pub(crate) fn wallet() -> WalletFixture {
         status: "active",
         balance_nanograms: "0".to_owned(),
         seqno: 0,
+        with_wallet_data: false,
         sync_utime: Some(1_800_000_000),
         local_signing: true,
     }
@@ -542,6 +543,7 @@ pub(crate) struct WalletFixture {
     pub(super) status: &'static str,
     pub(super) balance_nanograms: String,
     pub(super) seqno: u32,
+    pub(super) with_wallet_data: bool,
     pub(super) sync_utime: Option<u64>,
     local_signing: bool,
 }
@@ -593,6 +595,12 @@ impl WalletFixture {
     #[must_use]
     pub(crate) const fn seqno(mut self, seqno: u32) -> Self {
         self.seqno = seqno;
+        self
+    }
+
+    #[must_use]
+    pub(crate) const fn with_wallet_data(mut self) -> Self {
+        self.with_wallet_data = true;
         self
     }
 
