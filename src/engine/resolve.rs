@@ -1,7 +1,6 @@
 //! Public single-shot recovery of the durable outgoing-send journal.
 
 use super::WalletClient;
-use super::provider::parse_account;
 use super::resolution::ResolutionRequests;
 use super::state::ensure_running;
 use crate::transport::build_toncenter_v2_request;
@@ -74,18 +73,6 @@ impl WalletClient {
             return self.complete_standalone_resolution(generation, Some(snapshot));
         };
 
-        // Expiration uses provider synchronization time, never device time. A
-        // wrong local clock must not unlock the wallet for a replacement while
-        // the original signed message can still be accepted on-chain.
-        let account = self
-            .execute_tracked_standalone_resolution_request(generation, &account_request)
-            .await?
-            .and_then(|body| parse_account(&body))
-            .map_err(|error| {
-                self.fail_standalone_resolution(generation, error.developer_message)
-            })?;
-
-        let provider_time = account.sync_utime;
         let requests = ResolutionRequests::new(&config, &pending, resolution_ids)
             .map_err(|error| self.fail_standalone_resolution(generation, error.to_string()))?;
         let resolved = self
@@ -93,7 +80,7 @@ impl WalletClient {
                 generation,
                 &config,
                 pending.clone(),
-                provider_time,
+                &account_request,
                 &requests,
             )
             .await?;

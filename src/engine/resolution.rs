@@ -10,6 +10,7 @@ use crate::{
 };
 
 use super::WalletClient;
+use super::provider::parse_account;
 use super::resolution_http::{
     build_executed_by_message_request, build_pending_transactions_request,
     build_wallet_state_request, parse_executed_message, parse_pending_message, parse_wallet_seqno,
@@ -32,6 +33,11 @@ pub(super) struct ResolvedPending {
 enum ResolutionOwner {
     Send(u64),
     Standalone(u64),
+}
+
+enum ResolutionTime<'a> {
+    Known(u64),
+    FromAccount(&'a HttpRequest),
 }
 
 impl ResolutionRequests {
@@ -114,7 +120,7 @@ impl WalletClient {
             ResolutionOwner::Send(generation),
             config,
             pending,
-            provider_time,
+            ResolutionTime::Known(provider_time),
             requests,
         )
         .await
@@ -127,17 +133,33 @@ impl WalletClient {
         generation: u64,
         config: &WalletClientConfig,
         pending: PendingSendRecord,
-        provider_time: u64,
+        account_request: &HttpRequest,
         requests: &ResolutionRequests,
     ) -> Result<ResolvedPending, WalletClientError> {
         self.resolve_pending_with_owner(
             ResolutionOwner::Standalone(generation),
             config,
             pending,
-            provider_time,
+            ResolutionTime::FromAccount(account_request),
             requests,
         )
         .await
+    }
+
+    async fn confirmed_message(
+        &self,
+        owner: ResolutionOwner,
+        request: &HttpRequest,
+    ) -> Result<Option<SendResolution>, WalletClientError> {
+        let executed = self
+            .execute_resolution_request(owner, request)
+            .await?
+            .and_then(|body| parse_executed_message(&body))
+            .map_err(|error| self.resolution_failed_error(owner, error.developer_message))?;
+        Ok(executed.map(|executed| SendResolution::Confirmed {
+            transaction_hash: executed.transaction_hash,
+            transaction_lt: executed.transaction_lt,
+        }))
     }
 
     /// Classifies one persisted message from ordered provider evidence and
@@ -147,9 +169,35 @@ impl WalletClient {
         owner: ResolutionOwner,
         config: &WalletClientConfig,
         pending: PendingSendRecord,
-        provider_time: u64,
+        time: ResolutionTime<'_>,
         requests: &ResolutionRequests,
     ) -> Result<ResolvedPending, WalletClientError> {
+        // Evidence is deliberately checked from strongest to weakest. In
+        // particular, our own successful message also increments wallet seqno,
+        // so looking at seqno before the message hash would mislabel a confirmed
+        // transfer as Replaced.
+        if pending.kind != SignedMessageKind::Internal
+            && let Some(confirmed) = self.confirmed_message(owner, &requests.executed).await?
+        {
+            return self
+                .persist_send_resolution(owner, pending, confirmed)
+                .await;
+        }
+
+        // Expiration uses provider synchronization time, never device time. A
+        // wrong local clock must not unlock the wallet for a replacement while
+        // the original signed message can still be accepted on-chain.
+        let provider_time = match time {
+            ResolutionTime::Known(time) => time,
+            ResolutionTime::FromAccount(request) => {
+                self.execute_resolution_request(owner, request)
+                    .await?
+                    .and_then(|body| parse_account(&body))
+                    .map_err(|error| self.resolution_failed_error(owner, error.developer_message))?
+                    .sync_utime
+            }
+        };
+
         if pending.kind == SignedMessageKind::Internal {
             let indexed_seqno = self
                 .execute_resolution_request(owner, &requests.wallet_state)
@@ -177,29 +225,6 @@ impl WalletClient {
                 resolution: SendResolution::StillPending(PendingReason::AwaitingWindow),
                 journal: pending.current_journal(),
             });
-        }
-
-        // Evidence is deliberately checked from strongest to weakest. In
-        // particular, our own successful message also increments wallet seqno,
-        // so looking at seqno before the message hash would mislabel a confirmed
-        // transfer as Replaced.
-        let executed = self
-            .execute_resolution_request(owner, &requests.executed)
-            .await?
-            .and_then(|body| parse_executed_message(&body))
-            .map_err(|error| self.resolution_failed_error(owner, error.developer_message))?;
-
-        if let Some(executed) = executed {
-            return self
-                .persist_send_resolution(
-                    owner,
-                    pending,
-                    SendResolution::Confirmed {
-                        transaction_hash: executed.transaction_hash,
-                        transaction_lt: executed.transaction_lt,
-                    },
-                )
-                .await;
         }
 
         // pendingTransactions is optional across Toncenter-compatible providers.
@@ -231,43 +256,31 @@ impl WalletClient {
             .and_then(|body| parse_wallet_seqno(&body))
             .map_err(|error| self.resolution_failed_error(owner, error.developer_message))?;
 
-        if indexed_seqno > pending.seqno {
-            // The transaction and wallet-state requests are separate DB snapshots.
-            // Recheck after observing the increment so a commit between the first
-            // two reads cannot be misclassified as a replacement.
-            let executed = self
-                .execute_resolution_request(owner, &requests.executed_recheck)
-                .await?
-                .and_then(|body| parse_executed_message(&body))
-                .map_err(|error| self.resolution_failed_error(owner, error.developer_message))?;
-
-            if let Some(executed) = executed {
-                return self
-                    .persist_send_resolution(
-                        owner,
-                        pending,
-                        SendResolution::Confirmed {
-                            transaction_hash: executed.transaction_hash,
-                            transaction_lt: executed.transaction_lt,
-                        },
-                    )
-                    .await;
-            }
-
-            return self
-                .persist_send_resolution(owner, pending, SendResolution::Replaced)
-                .await;
-        }
-
-        if pending_observed
+        let expired = pending_observed
             && resolution_window_expired(
                 provider_time,
                 pending.valid_until,
                 config.resolution_margin_seconds,
-            )
+            );
+        let replaced = indexed_seqno > pending.seqno;
+        // The first lookup can predate the seqno change or the standalone expiry check.
+        if (replaced || (expired && matches!(time, ResolutionTime::FromAccount(_))))
+            && let Some(confirmed) = self
+                .confirmed_message(owner, &requests.executed_recheck)
+                .await?
         {
             return self
-                .persist_send_resolution(owner, pending, SendResolution::Expired)
+                .persist_send_resolution(owner, pending, confirmed)
+                .await;
+        }
+        if replaced || expired {
+            let resolution = if replaced {
+                SendResolution::Replaced
+            } else {
+                SendResolution::Expired
+            };
+            return self
+                .persist_send_resolution(owner, pending, resolution)
                 .await;
         }
 

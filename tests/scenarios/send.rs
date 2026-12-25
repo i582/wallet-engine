@@ -951,6 +951,20 @@ fn resolver_rejects_a_cas_winner_with_another_signed_message() {
 }
 
 #[test]
+fn standalone_confirmation_does_not_depend_on_account_availability() {
+    scenario("indexed external message needs no provider clock")
+        .given(wallet().active().balance(grams(10)).seqno(7))
+        .when(call("first", send().to(own_address()).grams(1)))
+        .then(result("first").submitted())
+        .given(provider().message_is_executed().account_fails(503))
+        .when(call("resolve", resolve_pending()))
+        .then(succeeds("resolve"))
+        .then(snapshot().send_phase(SendPhase::Confirmed))
+        .then(protected_secret_read_count(1))
+        .run();
+}
+
+#[test]
 fn restart_sweep_confirms_without_reading_the_secret_again() {
     scenario("restart sweep confirms a durable unknown submission")
         .given(wallet().active().balance(grams(10)).seqno(7))

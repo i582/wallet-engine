@@ -861,7 +861,10 @@ current durable send can be overridden this way.
 
 `resolvePending` never unlocks the mnemonic and never signs. It evaluates
 evidence from strongest to weakest so a confirmed message is not mistaken for
-a replacement merely because both advance the wallet seqno.
+a replacement merely because both advance the wallet seqno. For external
+messages an indexed transaction immediately confirms the send, even when
+the account endpoint is unavailable. On a miss the engine reads provider time
+and checks the message again before recording expiration or replacement.
 
 ```mermaid
 flowchart TD
@@ -872,12 +875,12 @@ flowchart TD
     Exists -- absent --> Current["RETURN VALUE<br/>current SendSnapshot"]
     Exists -- already terminal --> Terminal["RETURN VALUE<br/>terminal SendSnapshot"]
     Exists -- invalid / host failure --> Failed["CALL ERROR<br/>SendFailed"]
-    Exists -- pending --> Time["Load provider synchronization time"]
-    Time -- provider failure --> Failed
-    Time --> Executed{"Transaction found by<br/>inbound message hash?"}
+    Exists -- pending external --> Executed{"Transaction found by<br/>inbound message hash?"}
     Executed -- provider failure --> Failed
     Executed -- yes --> Confirmed["Confirmed"]
-    Executed -- no --> Mempool{"Message in pending set?"}
+    Executed -- no --> Time["Load provider synchronization time"]
+    Time -- provider failure --> Failed
+    Time --> Mempool{"Message in pending set?"}
     Mempool -- yes --> InMempool["Still pending: InMempool"]
     Mempool -- absent or 404 / 405 --> SeqnoObserved
     Mempool -- other endpoint error --> SeqnoUnknown
@@ -897,7 +900,10 @@ flowchart TD
     Expired{"Pending absence observed and<br/>time > validUntil + margin?"}
     AdvancedObserved -- no --> Expired
     AdvancedUnknown -- no --> Awaiting
-    Expired -- yes --> ExpiredResult["Expired"]
+    Expired -- yes --> LastCheck{"Transaction now indexed?"}
+    LastCheck -- provider failure --> Failed
+    LastCheck -- yes --> Confirmed
+    LastCheck -- no --> ExpiredResult["Expired"]
     Expired -- no --> Awaiting["Still pending: AwaitingWindow"]
 
     InMempool --> PendingReturn

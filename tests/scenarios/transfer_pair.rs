@@ -17,6 +17,8 @@ use super::support::{MemoryPlatformHost, test_wallet};
 struct Relay {
     platform: Arc<MemoryPlatformHost>,
     state: &'static str,
+    sync_time: u64,
+    indexed_on: Option<usize>,
     outcome: Result<(), TransferSubmissionError>,
     calls: Mutex<Vec<&'static str>>,
     transfers: Mutex<Vec<PreparedTransfer>>,
@@ -27,6 +29,8 @@ impl Relay {
         Arc::new(Self {
             platform: Arc::new(MemoryPlatformHost::default()),
             state,
+            sync_time: 1_800_000_000,
+            indexed_on: None,
             outcome,
             calls: Mutex::default(),
             transfers: Mutex::default(),
@@ -67,7 +71,7 @@ impl WalletStatuslessHost for Relay {
             (
                 "account",
                 json!({"ok": true, "result": {
-                    "state": self.state, "balance": "100", "sync_utime": 1_800_000_000
+                    "state": self.state, "balance": "100", "sync_utime": self.sync_time
                 }}),
             )
         } else if request.url.ends_with("/api/v2/jsonRPC") {
@@ -82,7 +86,19 @@ impl WalletStatuslessHost for Relay {
                 json!({"ok": true, "result": {"stack": [["num", "0x2a"]]}}),
             )
         } else if request.url.contains("/api/v3/transactionsByMessage?") {
-            ("executed", json!({"transactions": []}))
+            let lookup = 1 + self
+                .calls
+                .lock()
+                .expect("calls")
+                .iter()
+                .filter(|&&name| name == "executed")
+                .count();
+            let transactions = if self.indexed_on == Some(lookup) {
+                json!([{"hash": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "lt": "42"}])
+            } else {
+                json!([])
+            };
+            ("executed", json!({"transactions": transactions}))
         } else if request.url.contains("/api/v3/pendingTransactions?") {
             ("pending", json!({"transactions": []}))
         } else if request.url.contains("/api/v3/walletStates?") {
@@ -231,6 +247,50 @@ fn pair_handoff_holds_the_send_slot_until_the_service_answers() {
         assert_eq!(first.await.expect("send").phase, SendPhase::Submitted);
         assert_eq!(relay.platform.secret_read_count(), 1);
     });
+}
+
+fn submitted_relay(sync_time: u64, indexed_on: Option<usize>) -> Arc<Relay> {
+    let mut relay = Relay::new("active", Ok(()));
+    let result = block_on(
+        relay
+            .client()
+            .send_transfer_pair(request("payment"), relay.clone()),
+    )
+    .expect("send");
+    assert_eq!(result.phase, SendPhase::Submitted);
+    let provider = Arc::get_mut(&mut relay).expect("client dropped");
+    provider.sync_time = sync_time;
+    provider.indexed_on = indexed_on;
+    provider.calls.get_mut().expect("calls").clear();
+    relay
+}
+
+#[test]
+fn a_message_indexed_during_the_clock_read_wins_over_expiration() {
+    for (indexed_on, expected) in [(Some(2), SendPhase::Confirmed), (None, SendPhase::Expired)] {
+        let relay = submitted_relay(1_800_000_361, indexed_on);
+        let snapshot = block_on(relay.client().resolve_pending()).expect("resolve");
+        assert_eq!(snapshot.phase, expected);
+        assert_eq!(
+            *relay.calls.lock().expect("calls"),
+            ["executed", "account", "pending", "wallet", "executed"]
+        );
+        assert_eq!(relay.platform.secret_read_count(), 1);
+    }
+}
+
+#[test]
+fn standalone_resolution_keeps_the_exact_expiration_boundary_pending() {
+    let relay = submitted_relay(1_800_000_360, None);
+    let snapshot = block_on(relay.client().resolve_pending()).expect("resolve");
+    assert_eq!(
+        snapshot.resolution.expect("resolution").pending_reason,
+        Some(wallet_engine::PendingReason::AwaitingWindow)
+    );
+    assert_eq!(
+        *relay.calls.lock().expect("calls"),
+        ["executed", "account", "pending", "wallet"]
+    );
 }
 
 #[test]
