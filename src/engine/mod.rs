@@ -31,4 +31,4 @@ mod state;
 mod validation;
 
 pub use client::WalletClient;
-pub use host::WalletPlatformHost;
+pub use host::{WalletPlatformHost, WalletTransferPairHost};

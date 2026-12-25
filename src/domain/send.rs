@@ -178,7 +178,9 @@ pub struct SendRequest {
 ///
 /// The engine resolves one fresh wallet sequence number and one expiration
 /// timestamp, then signs the transfer as both an incoming external message and
-/// an owner-signed internal message. It does not submit or persist either BOC.
+/// an owner-signed internal message. [`crate::WalletClient::prepare_transfer`]
+/// only signs them. [`crate::WalletClient::send_transfer_pair`] also journals
+/// the external message and hands both to one host callback.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct PrepareTransferRequest {
@@ -194,8 +196,7 @@ pub struct PrepareTransferRequest {
 /// Two signed delivery forms prepared from the same wallet state.
 ///
 /// Both BOCs cover the same `seqno` and `valid_until`, so they are alternative
-/// representations of one transfer. The caller must hand off only the delivery
-/// form selected by its server. This result is not written to the send journal.
+/// representations of one transfer. Only one form may be delivered on chain.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedTransfer {
@@ -209,6 +210,26 @@ pub struct PreparedTransfer {
     pub seqno: u32,
     /// Unix expiration timestamp covered by both signed messages.
     pub valid_until: u64,
+}
+
+/// Failure of a host submission. Diagnostics must omit signed BOCs and secrets.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+#[uniffi::export(Display)]
+pub enum TransferSubmissionError {
+    /// The service definitively refused both alternatives.
+    #[error("transfer rejected: {diagnostic}")]
+    Rejected { diagnostic: String },
+    /// The service might have accepted the transfer. Keep the journal pending.
+    #[error("transfer submission unknown: {diagnostic}")]
+    Unknown { diagnostic: String },
+}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for TransferSubmissionError {
+    fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Unknown {
+            diagnostic: "transfer submission callback failed".to_owned(),
+        }
+    }
 }
 
 /// Requests durable submission of an already signed external wallet message.

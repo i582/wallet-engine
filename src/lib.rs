@@ -53,7 +53,7 @@ mod types;
 mod wallet;
 
 pub use domain::*;
-pub use engine::{WalletClient, WalletPlatformHost};
+pub use engine::{WalletClient, WalletPlatformHost, WalletTransferPairHost};
 pub use ton_connect::*;
 pub use ton_connect_tlb::{
     TonConnectSignDataCellDecoding, TonConnectSignDataCellFailure, TonConnectSignDataCellField,

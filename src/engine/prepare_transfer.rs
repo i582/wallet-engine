@@ -5,7 +5,8 @@ use crate::transport::build_toncenter_v2_request;
 use crate::wallet::send::FreshSendAccount;
 use crate::wallet::transfer::{derive_source, prepare_transfer_pair};
 use crate::{
-    AccountStatus, PrepareTransferRequest, PreparedTransfer, SendRequest, WalletClientError,
+    AccountStatus, PrepareTransferRequest, PreparedTransfer, SendIntent, SendRequest,
+    UnsignedDecimalString, WalletClientError,
 };
 
 use super::WalletClient;
@@ -15,37 +16,61 @@ use super::send_http::{build_seqno_request, parse_seqno};
 use super::send_state::SensitiveBytes;
 use super::state::{OperationFamily, ensure_running};
 
+pub(super) struct TransferAlternatives {
+    pub(super) gasless_intent: Option<SendIntent>,
+    pub(super) minimum_requested: Option<UnsignedDecimalString>,
+}
+
+impl PrepareTransferRequest {
+    /// Validate both batches before either signing path requests the secret.
+    pub(super) fn into_send_request(
+        self,
+    ) -> Result<(SendRequest, TransferAlternatives), WalletClientError> {
+        let requested = self
+            .intent
+            .exact_value_total()
+            .map_err(|_| WalletClientError::InvalidSendRequest)?;
+        let gasless_intent = self.gasless_messages.map(|messages| SendIntent {
+            expiration: self.intent.expiration.clone(),
+            messages,
+        });
+        let gasless_requested = gasless_intent
+            .as_ref()
+            .map(SendIntent::exact_value_total)
+            .transpose()
+            .map_err(|_| WalletClientError::InvalidSendRequest)?;
+        let minimum_requested = match (requested, gasless_requested) {
+            (Some(normal), Some(Some(gasless))) => Some(normal.min(gasless)),
+            (normal, None) => normal,
+            _ => None,
+        };
+        Ok((
+            SendRequest {
+                operation_id: self.operation_id,
+                force: false,
+                intent: self.intent,
+            },
+            TransferAlternatives {
+                gasless_intent,
+                minimum_requested,
+            },
+        ))
+    }
+}
+
 #[uniffi::export]
 impl WalletClient {
     /// Signs external and internal delivery forms without submitting either one.
     ///
     /// The client fetches account state and `seqno` once, resolves one
     /// `valid_until`, and unlocks the protected phrase once. Both returned BOCs
-    /// share a sequence number and are mutually exclusive delivery alternatives. This method does not read or write the send
-    /// journal and does not submit either message.
+    /// share a sequence number and are mutually exclusive delivery alternatives.
+    /// This method does not access the journal or submit either message.
     pub async fn prepare_transfer(
         &self,
         request: PrepareTransferRequest,
     ) -> Result<PreparedTransfer, WalletClientError> {
-        let requested = request
-            .intent
-            .exact_value_total()
-            .map_err(|_| WalletClientError::InvalidSendRequest)?;
-        let gasless_intent = request.gasless_messages.map(|messages| crate::SendIntent {
-            expiration: request.intent.expiration.clone(),
-            messages,
-        });
-        let gasless_requested = gasless_intent
-            .as_ref()
-            .map(crate::SendIntent::exact_value_total)
-            .transpose()
-            .map_err(|_| WalletClientError::InvalidSendRequest)?;
-        let operation_id = request.operation_id.clone();
-        let send_request = SendRequest {
-            operation_id: request.operation_id,
-            force: false,
-            intent: request.intent,
-        };
+        let (send_request, alternatives) = request.into_send_request()?;
 
         let (generation, config, expected_source, account_request, seqno_request, secret_request) = {
             let mut state = self.lock()?;
@@ -104,12 +129,7 @@ impl WalletClient {
             }
         };
 
-        let minimum_requested = match (requested, gasless_requested) {
-            (Some(normal), Some(Some(gasless))) => Some(normal.min(gasless)),
-            (normal, None) => normal,
-            _ => None,
-        };
-        if let Some(requested_nanograms) = minimum_requested
+        if let Some(requested_nanograms) = alternatives.minimum_requested
             && requested_nanograms > account.balance_nanograms
         {
             let error = WalletClientError::InsufficientBalance {
@@ -177,7 +197,7 @@ impl WalletClient {
             &expected_source,
             config.network,
             &send_request,
-            gasless_intent,
+            alternatives.gasless_intent,
             &fresh,
             valid_until,
         )
@@ -190,7 +210,7 @@ impl WalletClient {
 
         self.complete_transfer_preparation(generation)?;
         Ok(PreparedTransfer {
-            operation_id,
+            operation_id: send_request.operation_id,
             external_boc: external.signed_boc,
             internal_boc: internal.signed_boc,
             seqno,

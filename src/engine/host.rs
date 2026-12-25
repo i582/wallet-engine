@@ -4,9 +4,24 @@ use async_trait::async_trait;
 
 use crate::{
     JournalCompareExchange, JournalCompareExchangeResult, JournalHostError, JournalKey,
-    JournalRecord, ProtectedSecretHostError, ProtectedSecretRead, ProtectedSecretRef,
-    ProtectedSecretStore,
+    JournalRecord, PreparedTransfer, ProtectedSecretHostError, ProtectedSecretRead,
+    ProtectedSecretRef, ProtectedSecretStore, TransferSubmissionError,
 };
+
+/// Submits both signed alternatives in one request to a service that selects one.
+///
+/// The engine calls this host only after the external BOC is durable. The host
+/// owns the submission deadline and must never broadcast the two BOCs separately.
+#[uniffi::export(foreign)]
+#[async_trait]
+pub trait WalletTransferPairHost: Send + Sync {
+    /// Return success on acceptance, `Rejected` only for a definite refusal,
+    /// and `Unknown` on timeout, lost responses, or ambiguous receipts.
+    async fn submit_transfer_pair(
+        &self,
+        transfer: PreparedTransfer,
+    ) -> Result<(), TransferSubmissionError>;
+}
 
 /// Supplies protected storage and durable journal storage.
 ///

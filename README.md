@@ -1123,6 +1123,26 @@ does not submit the message.
 7. stores the exact signed BoC in the host journal.
 8. submits that BoC to the provider.
 
+For a service that chooses between normal and gasless delivery, use
+`send_transfer_pair(request, host)` in Rust or C++. It accepts the same
+`PrepareTransferRequest` as `prepare_transfer`. The engine resolves any previous
+pending send before signing, reads the account and active wallet's `seqno`
+once, and signs both forms with the same expiration. If the two batches have
+different exact totals, the lower total must fit the balance. The service must
+select a viable form.
+
+Implement `WalletTransferPairHost::submit_transfer_pair` to send both BOCs in
+one service call. The callback receives a `PreparedTransfer` after the external
+BOC is durable. The engine makes no separate provider submission. Enforce a
+deadline in the host and return success only on acceptance. Report a definite
+refusal as `TransferSubmissionError::Rejected`. Report an ambiguous result,
+including a timeout, as `Unknown` so the wallet keeps the operation pending.
+
+The journal and `SendResult` identify the external BOC. Keep the service
+receipt for internal delivery. An advanced `seqno` without the external
+message can resolve as `Replaced` even when the service delivered the
+internal form.
+
 `sendBoc` enters the same workflow with an already signed external message. It
 skips secret authorization and signing, but still reloads account state,
 requires the supplied `seqno` and expiration to be current, validates the BOC

@@ -1,6 +1,11 @@
 //! Wallet transfer orchestration.
+use std::sync::Arc;
+
 use super::client::WalletClient;
 use super::expiration::resolve_send_expiration;
+use super::prepare_transfer::TransferAlternatives;
+use super::provider::parse_account;
+use super::resolution::ResolutionRequests;
 use super::send_http::{
     SendBocResponse, build_send_boc_request, build_seqno_request, is_explicit_send_rejection,
     parse_send_response, parse_seqno,
@@ -9,16 +14,24 @@ use super::send_state::SensitiveBytes;
 use super::state::{OperationFamily, ensure_running};
 
 use crate::transport::build_toncenter_v2_request;
-use crate::wallet::send::{FreshSendAccount, PreparedTransfer, SendDirective, SendWorkflow};
-use crate::wallet::transfer::{derive_source, prepare_transfer};
+use crate::wallet::send::{
+    FreshSendAccount, PreparedTransfer, SendDirective, SendResolution, SendWorkflow,
+    pending_send_record,
+};
+use crate::wallet::transfer::{derive_source, prepare_transfer, prepare_transfer_pair};
 use crate::{
-    AccountStatus, HttpRequestId, SendPhase, SendRequest, SendResult, WalletClientConfig,
-    WalletClientError,
+    AccountStatus, Boc, HttpRequest, HttpRequestId, PrepareTransferRequest, SendPhase, SendRequest,
+    SendResult, TransferSubmissionError, WalletClientConfig, WalletClientError,
+    WalletTransferPairHost,
 };
 
-use super::provider::parse_account;
-use super::resolution::ResolutionRequests;
-use crate::wallet::send::{SendResolution, pending_send_record};
+enum Submission {
+    Provider(HttpRequest),
+    Pair {
+        host: Arc<dyn WalletTransferPairHost>,
+        internal_boc: Boc,
+    },
+}
 
 #[uniffi::export]
 impl WalletClient {
@@ -38,6 +51,32 @@ impl WalletClient {
     /// Workflow failures return a typed send error. The same bounded diagnostic
     /// is published in `snapshot().send.error_message`.
     pub async fn send(&self, request: SendRequest) -> Result<SendResult, WalletClientError> {
+        self.send_signed(request, None).await
+    }
+
+    /// Signs two alternatives with one fresh account read and one shared seqno.
+    ///
+    /// A pending send must resolve before signing. The external message is
+    /// journaled just like [`Self::send`], then the host receives both BOCs
+    /// together. The engine never submits a second copy through the provider.
+    /// The result and pending resolution identify the external message. The
+    /// host must retain the service receipt if it selects internal delivery.
+    pub async fn send_transfer_pair(
+        &self,
+        request: PrepareTransferRequest,
+        host: Arc<dyn WalletTransferPairHost>,
+    ) -> Result<SendResult, WalletClientError> {
+        let (request, alternatives) = request.into_send_request()?;
+        self.send_signed(request, Some((alternatives, host))).await
+    }
+}
+
+impl WalletClient {
+    async fn send_signed(
+        &self,
+        request: SendRequest,
+        pair: Option<(TransferAlternatives, Arc<dyn WalletTransferPairHost>)>,
+    ) -> Result<SendResult, WalletClientError> {
         // Reserve one send generation and every HTTP ID under the state lock.
         // This makes concurrent sends single-flight and lets late callbacks be ignored safely.
         let (
@@ -184,10 +223,15 @@ impl WalletClient {
         // Reject an impossible value before reading the mnemonic or creating a signed BOC.
         // Fees are intentionally not estimated here, so equality can still fail on-chain.
         let available = &account.balance_nanograms;
-        let Ok(requested) = request.intent.exact_value_total() else {
-            let error = WalletClientError::InvalidSendRequest;
-            self.fail_send(generation, error.to_string())?;
-            return Err(error);
+        let requested = if let Some((alternatives, _)) = &pair {
+            alternatives.minimum_requested.clone()
+        } else {
+            let Ok(requested) = request.intent.exact_value_total() else {
+                let error = WalletClientError::InvalidSendRequest;
+                self.fail_send(generation, error.to_string())?;
+                return Err(error);
+            };
+            requested
         };
         if let Some(nanograms) = &requested
             && nanograms > available
@@ -270,6 +314,37 @@ impl WalletClient {
 
         self.publish_send_workflow(generation, &workflow)?;
 
+        if let Some((alternatives, host)) = pair {
+            let (external, internal) = prepare_transfer_pair(
+                secret.as_slice(),
+                &config.record_id,
+                &expected_source,
+                config.network,
+                &request,
+                alternatives.gasless_intent,
+                &fresh,
+                valid_until,
+            )
+            .map_err(|error| {
+                self.send_failed_error(
+                    generation,
+                    format!("failed to prepare transfer pair: {error}"),
+                )
+            })?;
+            drop(secret);
+            return self
+                .commit_and_submit(
+                    generation,
+                    workflow,
+                    external,
+                    Submission::Pair {
+                        host,
+                        internal_boc: internal.signed_boc,
+                    },
+                )
+                .await;
+        }
+
         let prepared = prepare_transfer(
             secret.as_slice(),
             &config.record_id,
@@ -282,10 +357,14 @@ impl WalletClient {
         .map_err(|error| {
             self.send_failed_error(generation, format!("failed to prepare transfer: {error}"))
         })?;
+        drop(secret);
         self.submit_prepared_send(generation, &config, submit_request_id, workflow, prepared)
             .await
     }
+}
 
+#[uniffi::export]
+impl WalletClient {
     /// Cancels the active send before its durable commit boundary.
     ///
     /// After journal persistence starts, this method returns
@@ -332,15 +411,32 @@ impl WalletClient {
         generation: u64,
         config: &WalletClientConfig,
         submit_request_id: HttpRequestId,
-        mut workflow: SendWorkflow,
+        workflow: SendWorkflow,
         prepared: PreparedTransfer,
     ) -> Result<SendResult, WalletClientError> {
-        let operation_id = prepared.operation_id.clone();
-        let signed_boc = prepared.signed_boc.clone();
         let submit_request =
             build_send_boc_request(config, submit_request_id, &prepared.signed_boc).map_err(
                 |_| self.send_failed_error(generation, "failed to construct submission"),
             )?;
+        self.commit_and_submit(
+            generation,
+            workflow,
+            prepared,
+            Submission::Provider(submit_request),
+        )
+        .await
+    }
+
+    async fn commit_and_submit(
+        &self,
+        generation: u64,
+        mut workflow: SendWorkflow,
+        prepared: PreparedTransfer,
+        submission: Submission,
+    ) -> Result<SendResult, WalletClientError> {
+        let operation_id = prepared.operation_id.clone();
+        let seqno = prepared.seqno;
+        let valid_until = prepared.valid_until;
 
         let directive = workflow
             .transfer_prepared(prepared)
@@ -369,7 +465,7 @@ impl WalletClient {
             }
         })?;
         let SendDirective::Submit {
-            signed_boc: _,
+            signed_boc,
             message_hash,
         } = directive
         else {
@@ -382,16 +478,38 @@ impl WalletClient {
             .map_err(|error| self.submission_unknown_error(generation, error.to_string()))?;
         self.publish_send_workflow(generation, &workflow)?;
 
-        let submit_result = self
-            .execute_tracked_send_request(generation, &submit_request)
-            .await?;
-        let final_directive = match submit_result.and_then(|body| parse_send_response(&body)) {
-            Ok(SendBocResponse::Accepted) => workflow.submission_succeeded(None),
-            Ok(SendBocResponse::Rejected(message)) => workflow.submission_rejected(message),
-            Err(error) if is_explicit_send_rejection(&error) => {
-                workflow.submission_rejected(error.developer_message)
+        let final_directive = match submission {
+            Submission::Provider(request) => {
+                let result = self
+                    .execute_tracked_send_request(generation, &request)
+                    .await?;
+                match result.and_then(|body| parse_send_response(&body)) {
+                    Ok(SendBocResponse::Accepted) => workflow.submission_succeeded(None),
+                    Ok(SendBocResponse::Rejected(message)) => workflow.submission_rejected(message),
+                    Err(error) if is_explicit_send_rejection(&error) => {
+                        workflow.submission_rejected(error.developer_message)
+                    }
+                    Err(error) => workflow.submission_unknown(error.developer_message),
+                }
             }
-            Err(error) => workflow.submission_unknown(error.developer_message),
+            Submission::Pair { host, internal_boc } => {
+                let transfer = crate::PreparedTransfer {
+                    operation_id: operation_id.clone(),
+                    external_boc: signed_boc.clone(),
+                    internal_boc,
+                    seqno,
+                    valid_until,
+                };
+                match host.submit_transfer_pair(transfer).await {
+                    Ok(()) => workflow.submission_succeeded(None),
+                    Err(TransferSubmissionError::Rejected { diagnostic }) => {
+                        workflow.submission_rejected(diagnostic)
+                    }
+                    Err(TransferSubmissionError::Unknown { diagnostic }) => {
+                        workflow.submission_unknown(diagnostic)
+                    }
+                }
+            }
         }
         .map_err(|error| self.submission_unknown_error(generation, error.to_string()))?;
         let SendDirective::PersistJournal(mutation) = final_directive else {

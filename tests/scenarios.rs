@@ -20,5 +20,7 @@ mod pagination;
 mod refresh;
 #[path = "scenarios/send.rs"]
 mod send;
+#[path = "scenarios/transfer_pair.rs"]
+mod transfer_pair;
 #[path = "scenarios/wallet_lifecycle.rs"]
 mod wallet_lifecycle;

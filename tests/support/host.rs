@@ -810,7 +810,7 @@ impl WalletHttpHost for ScenarioHttpHost {
 }
 
 #[derive(Default)]
-pub(super) struct MemoryPlatformHost {
+pub(crate) struct MemoryPlatformHost {
     secrets: Mutex<HashMap<String, Vec<u8>>>,
     secret_reads: Mutex<u64>,
     secret_user_presence: Mutex<HashMap<String, bool>>,
@@ -910,7 +910,7 @@ impl MemoryPlatformHost {
         *gate = None;
     }
 
-    pub(super) fn store_test_secret(&self, secret_ref: &ProtectedSecretRef, bytes: &[u8]) {
+    pub(crate) fn store_test_secret(&self, secret_ref: &ProtectedSecretRef, bytes: &[u8]) {
         lock(&self.secrets).insert(secret_ref.value.clone(), bytes.to_vec());
     }
 
@@ -954,11 +954,11 @@ impl MemoryPlatformHost {
         });
     }
 
-    pub(super) fn fail_journal_write(&self, write_number: u64) {
+    pub(crate) fn fail_journal_write(&self, write_number: u64) {
         *lock(&self.journal_write_error_on) = Some(write_number);
     }
 
-    pub(super) fn secret_read_count(&self) -> u64 {
+    pub(crate) fn secret_read_count(&self) -> u64 {
         *lock(&self.secret_reads)
     }
 
