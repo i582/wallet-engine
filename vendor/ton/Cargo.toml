@@ -83,7 +83,12 @@ version = "0.22"
 
 [dependencies.ed25519-dalek]
 version = "2.2.0"
-features = ["zeroize"]
+default-features = false
+features = [
+    "alloc",
+    "fast",
+    "zeroize",
+]
 
 [dependencies.fastnum]
 version = "0.7"
