@@ -20,8 +20,8 @@ crc = "3.4.0"
 ed25519-dalek = { version = "2.2.0", default-features = false, features = ["alloc", "fast", "zeroize"] }
 getrandom = { version = "0.3.4", features = ["wasm_js"] }
 hex = "0.4.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.158"
 sha2 = "0.10.9"
 thiserror = "2.0.17"
 ton_core = "0.1.4"
